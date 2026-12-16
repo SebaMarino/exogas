@@ -646,7 +646,8 @@ class radial_simulation:
             self.mus[mask_m]=(Sigma_temp[0,mask_m]+Sigma_temp[1,mask_m]*(1.+16./12.))/(Sigma_temp[0,mask_m]/28.+Sigma_temp[1,mask_m]/6.) # Sigma+Oxigen/(N)
 
             self.dt=dt_step
-            Sigma_new=self.Sigma_next(Sigma_temp, self.MdotCO_t(t+dt_step), self.fir_t(t+dt_step))
+            t_mid=t+0.5*dt_step # input rate and fractional luminosity at mid-step (second-order accurate)
+            Sigma_new=self.Sigma_next(Sigma_temp, self.MdotCO_t(t_mid), self.fir_t(t_mid))
             r=self.max_rel_change(Sigma_temp, Sigma_new)
 
             if r>2.*self.dt_tol and dt_step>self.dt_min: # too large a change: repeat the step with a smaller dt

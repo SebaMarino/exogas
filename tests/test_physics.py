@@ -97,7 +97,7 @@ def test_time_varying_input_budget():
     MCO, MC = radial_masses(sim)
     t, tf = sim.ts, sim.tf
     expected = Mdot_tf * (1 + tf / tcoll)**2 * tcoll * (1 - 1 / (1 + t / tcoll))
-    np.testing.assert_allclose(MCO[1:] + MC[1:] / muc1co, expected[1:], rtol=0.02)
+    np.testing.assert_allclose(MCO[1:] + MC[1:] / muc1co, expected[1:], rtol=1e-3)  # mid-step input rate
     np.testing.assert_allclose(sim.MdotCO_t(sim.ts_sim), sim.MdotCO)
 
 
