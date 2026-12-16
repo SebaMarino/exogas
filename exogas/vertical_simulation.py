@@ -148,7 +148,10 @@ class vertical_simulation:
         else:
             self.w_theta=np.ones(1) # a single vertical ray
         self.inv_cos=1./np.cos(self.thetas) # path length factor of each ray
-        self.t_ion=1.0040e2 # yr, unshielded CI photoionisation timescale, calculated a priori (consistent with Rollins+2012)
+        # yr, unshielded CI photoionisation timescale in the ISRF (rate 3.39e-10 s-1) with the Leiden database
+        # CI photoionisation cross section (Heays et al. 2017; see photodissociation/README.md). Until December
+        # 2026 this was 100.4 yr, from a constant cross section of 1.6e-17 cm2.
+        self.t_ion=93.53
         
         #### adaptive timestep: each step is chosen so that the CO, CI and CII densities change by at most
         #### ~dt_tol (relative) in the cells above dt_floor_frac of their peak. Photodissociation, ionisation
