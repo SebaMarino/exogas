@@ -1,2 +1,8 @@
 # CO cross sections from the Leiden database (56 MB), downloaded to run photon_counting.ipynb; see README.md
 CO.txt
+# H, H2 and C cross sections from the Leiden database (178, 56 and 71 MB), for the shielding tables and figures
+H.txt
+H2.txt
+C.txt
+# original download of visser2009_CO_shielding/*.dat (same files, zipped)
+visser2009_CO_shielding/*.zip
