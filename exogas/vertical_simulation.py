@@ -130,6 +130,9 @@ class vertical_simulation:
         self.dz=(self.zs[1]-self.zs[0])
         self.Ntheta=int(Ntheta) if Ntheta is not None and Ntheta>0 else default_Ntheta
         self.thetas=np.linspace(0., np.pi/2.-1.0e-3, self.Ntheta)
+        # the discrete angle integral of sin(theta) is slightly below 1 (0.996 for Ntheta=10); dividing by it
+        # makes the unshielded photodissociation and ionisation rates exact
+        self.theta_norm=trapezoid(np.sin(self.thetas), self.thetas) if self.Ntheta>1 else 1.
         
         #### temporal grid
         if (self.photodissociation or self.ionization):
@@ -151,11 +154,13 @@ class vertical_simulation:
         if self.ts_out[i_epoch]<=self.dt:
             #sys.exit('1st output epoch >0 and shorter than simulation timestep = %1.1e yr'%(self.dt))
             print('1st or 2nd output epoch is shorter than default simulation timestep of %1.1e yr'%(self.dt))
-            print('lowering the timestep to %1.1e yr'%ts_out[i_epoch])
+            print('lowering the timestep to %1.1e yr'%self.ts_out[i_epoch])
             self.dt=self.ts_out[i_epoch]
 
 
-        self.Nt=int(self.tf/self.dt)+1
+        # shrink dt slightly so that it divides tf exactly and ts_sim matches the simulated time
+        self.Nt=int(np.ceil(self.tf/self.dt*(1.-1.0e-12)))+1
+        self.dt=self.tf/(self.Nt-1)
         self.ts_sim=np.linspace(0.0, self.tf, self.Nt)
         
         # this is to calculate numerically a factor used to calculate the gas input rate
@@ -277,6 +282,7 @@ class vertical_simulation:
         
         rhodot_diff=np.zeros((3,self.Nz))    
         rhodot_diff[:,:-1]= (F_half[:,1:]-F_half[:,:-1])/(self.dz) # Nz-1 # 2nd derivative
+        rhodot_diff[:,-1]= -F_half[:,-1]/self.dz # top cell: no flux through zmax, so it gains what the cell below loses
     
         return rhodot_diff
 
@@ -301,7 +307,7 @@ class vertical_simulation:
             # integrate over 4pi assuming density is constant with z
             R_top    = trapezoid(np.sin(self.thetas)*self.shielding_CO(self.NCOs_top[:,None]/np.cos(self.thetas), self.NCIs_top[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
             R_bottom = trapezoid(np.sin(self.thetas)*self.shielding_CO(self.NCOs_bottom[:,None]/np.cos(self.thetas), self.NCIs_bottom[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
-            return (R_top+R_bottom)*rho_temp[0,:]/260.
+            return (R_top+R_bottom)/self.theta_norm*rho_temp[0,:]/260.
         else:
 
             return (self.shielding_CO(self.NCOs_top, self.NCIs_top)  + self.shielding_CO(self.NCOs_bottom, self.NCIs_bottom))*rho_temp[0,:]/260. # Mearth/yr
@@ -343,6 +349,7 @@ class vertical_simulation:
         if self.Ntheta>1.:
             R_top= trapezoid(np.sin(self.thetas)* np.exp(- self.NCIs_top[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
             R_bottom=trapezoid(np.sin(self.thetas)* np.exp(- self.NCIs_bottom[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
+            R_top, R_bottom = R_top/self.theta_norm, R_bottom/self.theta_norm
         else:
             R_top    = np.exp(-self.NCIs_top*sigma_c1)
             R_bottom = np.exp(-self.NCIs_bottom*sigma_c1)
@@ -469,21 +476,44 @@ class vertical_simulation:
         ###########################################
         ############## photodissociation
         ###########################################
-        if self.ionization:
-            r_ionization=rho_temp[1,:]*self.R_ion()
-            r_recomb=rho_temp[2,:]*self.R_recomb(rho_temp)
-            rho_next[1,:]=rho_next[1,:]+self.dt*(r_recomb-r_ionization)
-            rho_next[2,:]=rho_next[2,:]-self.dt*(r_recomb-r_ionization)
+        # Solved exactly over dt for fixed rate coefficients: an explicit update becomes unstable
+        # (CII oscillates and diverges) once dt exceeds the recombination time 1/(alpha*n_e).
+        if self.ionization or self.cr_ion:
+            k_ion=0.
+            if self.ionization: k_ion=k_ion+self.R_ion()          # photoionisation, 1/yr
+            if self.cr_ion: k_ion=k_ion+self.R_ion_CR_C()         # cosmic-ray induced ionisation, 1/yr
+            c_rec=self.recomb_coeff() if self.ionization else 0.  # recombination: dRho_CII/dt = -c_rec*Rho_CII**2
+            rho_next[1,:], rho_next[2,:] = self.ionization_exact_step(rho_next[1,:], rho_next[2,:], k_ion, c_rec)
 
-        if self.cr_ion:
-
-            r_ion_cr = rho_temp[1,:]*self.R_ion_CR_C() 
-
-            rho_next[1,:]=rho_next[1,:]+self.dt*(-r_ion_cr)
-            rho_next[2,:]=rho_next[2,:]-self.dt*(-r_ion_cr)
-            
-            
         return rho_next
+
+    def recomb_coeff(self):
+        # recombination rate per unit CII mass density: R_recomb(rho) = recomb_coeff()*rho_CII  (1/yr per Mearth/au3)
+        return f_alpha_R(self.Tb)*Mearth/au_cm**3./(12.*mp)*year_s
+
+    def ionization_exact_step(self, rho_CI, rho_CII, k_ion, c_rec):
+        """Exact solution over self.dt of dRho_CII/dt = k_ion*Rho_CI - c_rec*Rho_CII**2 with the total carbon
+        Rho_CI+Rho_CII fixed (a Riccati equation; electrons come from carbon, so n_e = n_CII).
+        Returns the new CI and CII densities; both stay non-negative and carbon is conserved."""
+        rho_C=rho_CI+rho_CII
+        k=np.broadcast_to(np.asarray(k_ion, dtype=float), rho_C.shape)
+        a=k*rho_C # dRho_CII/dt = a - k*Rho_CII - c*Rho_CII**2
+        D=np.sqrt(k**2+4.*a*c_rec)
+        rho_CII_new=np.empty_like(rho_C)
+
+        ok=D>0.
+        # equilibrium written as 2a/(k+D) to avoid cancellation when 4ac << k**2
+        rho_eq=2.*a[ok]/(k[ok]+D[ok])
+        u0=rho_CII[ok]-rho_eq
+        one_minus_E=-np.expm1(-D[ok]*self.dt)
+        rho_CII_new[ok]=rho_eq+D[ok]*u0*(1.-one_minus_E)/(D[ok]+c_rec*u0*one_minus_E)
+
+        # no ionisation and no CII (D=0): nothing changes; no ionisation with CII: pure recombination
+        no=~ok
+        rho_CII_new[no]=rho_CII[no]/(1.+c_rec*rho_CII[no]*self.dt)
+
+        rho_CII_new=np.clip(rho_CII_new, 0., rho_C)
+        return rho_C-rho_CII_new, rho_CII_new
         
     def plot_panels(self, ts_plot=None, cmap='magma'):
 
@@ -494,12 +524,11 @@ class vertical_simulation:
         cmap=plt.get_cmap('magma')
         vmin=0.1
         vmax=0.8
+        if ts_plot is None:
+            ts_plot=np.logspace(3, int(np.log10(self.tf)), int(np.log10(self.tf))-3+1)
         Ntplot=len(ts_plot)
         major_ticks_x=np.arange(0., 10.0, 2.0)
         minor_ticks_x=np.arange(0., 10.0, 0.5)
-
-        if ts_plot is None:
-            ts_plot=np.logspace(3, int(np.log10(self.tf)), int(np.log10(self.tf))-3+1)
 
         fig=plt.figure(figsize=(8,5.))
         ax1=fig.add_subplot(231)

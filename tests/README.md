@@ -9,6 +9,7 @@ pytest -m "not slow"        # skip the 10 Myr accuracy runs, ~2 s
 | File | What it checks | Fails when |
 |---|---|---|
 | `test_physics.py` | CO input normalisation, mass budget (CO + C/μ = Ṁt), unshielded CO equilibrium M_CO = Ṁτ(1−e^(−t/τ)), finite and non-negative output | conservation or an analytic limit breaks |
+| `test_vertical.py` | vertical runs: mass budget with diffusion and ionisation (including gas at the top boundary), unshielded CO equilibrium, time grid, `plot_panels` | conservation, an analytic limit or plotting breaks |
 | `test_accuracy.py` (`slow`) | five 10 Myr radial runs (alpha from 1e-2 to 1e-4) at default numerics against fine-timestep (dt ≤ 6 yr) references: total CO and C mass within 5%, Σ(r) within 10% where Σ > 10% of the peak, 3% where Σ > 50% | the answer changes beyond tolerance |
 | `test_regression.py` (`regression`) | short radial and vertical runs reproduce stored output to 1e-8 | **any** change in the results |
 
