@@ -9,10 +9,15 @@ from tqdm import tqdm
 from exogas.constants import *
 from exogas.functions_misc import *
 
+try: # numpy>=2.0 (np.trapz is deprecated there and will be removed)
+    from numpy import trapezoid
+except ImportError: # older numpy
+    from numpy import trapz as trapezoid
+
 
 class vertical_simulation:
 
-    def __init__(self, Mstar=None, Lstar=None, Nz=None, zmax_to_H=None, T=None, rbelt=None, width=None, MdotCO=None,  alphar=None, alphav=None, mu0=None,ts_out=None, dt0=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None, carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None): #Ntout=None
+    def __init__(self, Mstar=None, Lstar=None, Nz=None, zmax_to_H=None, T=None, rbelt=None, width=None, MdotCO=None,  alphar=None, alphav=None, mu0=None,ts_out=None, dt0=None, dt_tol=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None, carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None): #Ntout=None
 
 
         # fco=None, fir=None, fion=None, mu0=None, Sigma_floor=None, rc=None,  tf=None, dt0=None, verbose=True, dt_skip=10, diffusion=True, photodissociation=True, carbon_capture=False, pcapture=None, MdotCO=None, tcoll=None, co_reformation=False,  preform=None, mixed=True):
@@ -44,7 +49,8 @@ class vertical_simulation:
         
         ##  simulation parameters
         default_tf=1.0e6 # yr
-        default_dt0=20. # yr (maximum dt)
+        default_dt0=None # yr, optional cap on the adaptive timestep
+        default_dt_tol=0.01 # maximum relative change of the densities per step (adaptive timestep)
         default_Ntout=11
         default_ts_out=np.linspace(0., default_tf, default_Ntout)
 
@@ -90,6 +96,10 @@ class vertical_simulation:
         self.Nt2=self.ts_out.shape[0]
         self.tf=self.ts_out[-1]
         self.dt0=dt0 if dt0 is not None else default_dt0
+        self.dt_tol=dt_tol if dt_tol is not None else default_dt_tol
+        self.dt_floor_frac=1.0e-3 # cells below this fraction of the peak density do not limit the timestep
+        self.dt_init=1.0 # yr, first timestep
+        self.dt_min=1.0e-6 # yr, steps this short are always accepted (guarantees progress)
         
         ################################
         #### calculate basic properties of the simulation
@@ -129,33 +139,31 @@ class vertical_simulation:
         self.dz=(self.zs[1]-self.zs[0])
         self.Ntheta=int(Ntheta) if Ntheta is not None and Ntheta>0 else default_Ntheta
         self.thetas=np.linspace(0., np.pi/2.-1.0e-3, self.Ntheta)
+        # the discrete angle integral of sin(theta) is slightly below 1 (0.996 for Ntheta=10); dividing by it
+        # makes the unshielded photodissociation and ionisation rates exact
+        self.theta_norm=trapezoid(np.sin(self.thetas), self.thetas) if self.Ntheta>1 else 1.
+        # weights such that sum_k f(theta_k)*w_theta[k] = trapezoid(sin(theta)*f(theta), theta)/theta_norm
+        if self.Ntheta>1:
+            h=np.diff(self.thetas)
+            w=np.zeros(self.Ntheta)
+            w[:-1]+=0.5*h
+            w[1:]+=0.5*h
+            self.w_theta=w*np.sin(self.thetas)/self.theta_norm
+        else:
+            self.w_theta=np.ones(1) # a single vertical ray
+        self.inv_cos=1./np.cos(self.thetas) # path length factor of each ray
+        self.t_ion=1.0040e2 # yr, unshielded CI photoionisation timescale, calculated a priori (consistent with Rollins+2012)
         
-        #### temporal grid
-        if (self.photodissociation or self.ionization):
-            if self.diffusion:
-                self.dt=min(0.3*self.dz**2/self.nuv_au2_yr, self.dt0) # yr, this definition fixes previous instabilities when it did not depend on dz
-            else:
-                self.dt=self.dt0
-        elif self.diffusion:
-            self.dt=0.1*self.tvisv
-        elif self.viscous:
-            self.dt=0.02*self.tvisr
-        else:   
-            self.dt=self.dt0
-
-        if self.ts_out[0]==0.:
-            i_epoch=1
-        else: i_epoch=0
-
-        if self.ts_out[i_epoch]<=self.dt:
-            #sys.exit('1st output epoch >0 and shorter than simulation timestep = %1.1e yr'%(self.dt))
-            print('1st or 2nd output epoch is shorter than default simulation timestep of %1.1e yr'%(self.dt))
-            print('lowering the timestep to %1.1e yr'%ts_out[i_epoch])
-            self.dt=self.ts_out[i_epoch]
-
-
-        self.Nt=int(self.tf/self.dt)+1
-        self.ts_sim=np.linspace(0.0, self.tf, self.Nt)
+        #### adaptive timestep: each step is chosen so that the CO, CI and CII densities change by at most
+        #### ~dt_tol (relative) in the cells above dt_floor_frac of their peak. Photodissociation, ionisation
+        #### and the viscous loss are solved exactly over each step, so the only stability limit is that of the
+        #### explicit vertical diffusion (0.3 dz^2/nu_v); dt0, if given, caps the step further. Steps are
+        #### shortened to land exactly on the output epochs ts_out.
+        self.dt_diff=0.3*self.dz**2/self.nuv_au2_yr # yr
+        self.dt_max=self.dt_diff if self.diffusion else np.inf
+        if self.dt0 is not None:
+            self.dt_max=min(self.dt_max, self.dt0)
+        self.dt=min(self.dt_init, self.dt_max) # current timestep, updated during the simulation
         
         # this is to calculate numerically a factor used to calculate the gas input rate
         Nr=10000
@@ -178,43 +186,41 @@ class vertical_simulation:
         dir_path = os.path.dirname(os.path.realpath(__file__))+'/photodissociation/'
 
         table_selfshielding=np.loadtxt(dir_path+'self-shielding.dat')
-        self.logfCO = interpolate.interp1d(np.log10(table_selfshielding[0,:]), np.log10(table_selfshielding[1,:]))
+        self.logNCO_table=np.log10(table_selfshielding[0,:])
+        self.logfCO_table=np.log10(table_selfshielding[1,:])
+        self.logfCO = interpolate.interp1d(self.logNCO_table, self.logfCO_table)
         self.minNCO=table_selfshielding[0,0]
         self.maxNCO=table_selfshielding[0,-1]
         
 
         
-         #### CO input rate
-        if MdotCO==None: # calculate Mdot CO based on fir
+        #### CO input rate and fractional luminosity (functions of time: MdotCO_t and fir_t)
+        self.fir_tf=self.fir # value at t=tf (constant if tcoll<0)
+        if MdotCO is None: # calculate Mdot CO based on fir
             if self.tcoll<0.:
                 print('fixed CO input rate based on constant fractional luminosity')
-                MdotCO_fixed= self.fco* 1.2e-3 * self.rbelt**1.5 / self.width  * self.fir**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
-                self.MdotCO=MdotCO_fixed*np.ones(self.Nt)
-                self.fir=self.fir*np.ones(self.Nt) # needed if carbon capture is implemented and we need to keep track of fir vs t
             else:
                 print('varying CO input rate based on final fractional luminosity and tcoll given by the user')
-                MdotCO_final= self.fco* 1.2e-3 * self.rbelt**1.5 / self.width  * self.fir**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
-                self.MdotCO=MdotCO_final*(1.+self.tf/self.tcoll)**2./(1.+self.ts_sim/self.tcoll)**2.
-                self.fir=self.fir*(1.+self.tf/self.tcoll)/(1.+self.ts_sim/self.tcoll)
-
-        elif MdotCO>0.: 
+            self.MdotCO_tf= self.fco* 1.2e-3 * self.rbelt**1.5 / self.width  * self.fir_tf**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
+        elif MdotCO>0.:
             if self.tcoll<0.:
                 print('fixed CO input rate based on Mdot given by the user')
-                self.MdotCO=np.ones(self.Nt)*MdotCO
-                self.fir=self.fir*np.ones(self.Nt)  # needed if carbon capture is implemented and we need to keep track of fir vs t
-
             else:
                 print('varying CO input rate based on final Mdot and tcoll given by the user')
-                self.MdotCO=MdotCO*(1.+self.tf/self.tcoll)**2./(1.+self.ts_sim/self.tcoll)**2.
-                self.fir=self.fir*(1.+self.tf/self.tcoll)/(1.+self.ts_sim/self.tcoll)
+            self.MdotCO_tf=MdotCO
         else:
             raise ValueError('input MdotCO must be a float greater than zero')
 
+        # sampled at the output epochs until the simulation runs, then at every simulated step (ts_sim)
+        self.ts_sim=self.ts_out*1.
+        self.Nt=self.ts_sim.shape[0]
+        self.MdotCO=self.MdotCO_t(self.ts_sim)
+        self.fir=self.fir_t(self.ts_sim)
 
         ### expected surface density
 
 
-        self.rho_dot=self.MdotCO[0]*self.geometry_belt
+        self.rho_dot=self.MdotCO_t(0.)*self.geometry_belt
         self.rho_eq_unshielded = self.rho_dot * 130.
 
         if self.co_reformation:
@@ -249,14 +255,13 @@ class vertical_simulation:
             print('Zmax = %1.1f au'%(self.zmax))
             print('Ntheta = %1.0f'%(self.Ntheta))
             print('Nz = %i'%(self.Nz))
-            print('Nt simulation=%i'%self.Nt)
-            print('simulation timestep = %1.1f yr'%self.dt)
+            print('adaptive timestep: maximum relative change per step = %1.1e, maximum timestep = %1.1e yr'%(self.dt_tol, self.dt_max))
             # print('vertical diffusion timescale to cross one vertical bin = %1.1e yr'%(self.dz**2./self.nuv_au2_yr))
             print('t_diffusion = %1.1e yr'%self.tvisv)
             print('t_vis = %1.1e yr'%self.tvisr)
-            print('MdotCO at t=0 is %1.1e Mearth/yr'%(self.MdotCO[0]))
-            print('MdotCO at t=%1.1e is %1.1e Mearth/yr'%(self.ts_sim[-1], self.MdotCO[-1]))
-            print('SigmadotCO at t=%1.1e is %1.1e Mearth/yr/au2'%(self.ts_sim[-1], Sdot_comets[ibelt]*self.MdotCO[-1]))
+            print('MdotCO at t=0 is %1.1e Mearth/yr'%(self.MdotCO_t(0.)))
+            print('MdotCO at t=%1.1e is %1.1e Mearth/yr'%(self.tf, self.MdotCO_t(self.tf)))
+            print('SigmadotCO at t=%1.1e is %1.1e Mearth/yr/au2'%(self.tf, Sdot_comets[ibelt]*self.MdotCO_t(self.tf)))
             print('T = %1.1f K'%(self.Tb))
             if self.co_reformation:
                 print('CO reformation on, k_reform = %1.1e cm3/s, estimated reformation timescale = %1.1e yr'%(self.k_reform, self.t_reform))
@@ -290,6 +295,7 @@ class vertical_simulation:
         
         rhodot_diff=np.zeros((3,self.Nz))    
         rhodot_diff[:,:-1]= (F_half[:,1:]-F_half[:,:-1])/(self.dz) # Nz-1 # 2nd derivative
+        rhodot_diff[:,-1]= -F_half[:,-1]/self.dz # top cell: no flux through zmax, so it gains what the cell below loses
     
         return rhodot_diff
 
@@ -297,7 +303,7 @@ class vertical_simulation:
 
         return 2./3. * self.rbelt * np.sqrt(2.*np.pi)*(self.sig_belt/np.sqrt(2.)) / self.nur_au2_yr  # yr derived from steady-state condition from Metzger+2012. Factor 1/sqrt(2) comes from the fact that release rate is prop to sigma**2
     
-    def Viscous_eovlution(self, rho_temp, t):
+    def Viscous_evolution(self, rho_temp, t):
 
         return rho_temp/self.viscous_tau()
 
@@ -307,61 +313,40 @@ class vertical_simulation:
         return MdotCO*self.geometry_belt
 
 
-    def Photodissociation_CO(self,rho_temp):
-    
+    def shielding_rates(self, NCOs, NCIs):
+        """Angle-averaged shielding factors from the column densities above (index 0) and below (index 1)
+        each cell, NCOs and NCIs of shape (2, Nz) in cm-2.
+        Returns (f_ph, f_ion), each of shape Nz and summed over both sides: f_ph is the CO photodissociation
+        shielding (CO self-shielding times CI shielding; 2 when unshielded) and f_ion the CI shielding
+        of CI photoionisation (2 when unshielded)."""
+        kcI=np.exp(-(NCIs[:,:,None]*sigma_c1)*self.inv_cos)          # (2, Nz, Ntheta)
+        kco=self.shielding_CO_self(NCOs[:,:,None]*self.inv_cos)
+        f_ph=np.einsum('szk,k->z', kco*kcI, self.w_theta)
+        f_ion=np.einsum('szk,k->z', kcI, self.w_theta)
+        return f_ph, f_ion
 
-        if self.Ntheta>1:
-            # integrate over 4pi assuming density is constant with z
-            R_top    = np.trapz(np.sin(self.thetas)*self.shielding_CO(self.NCOs_top[:,None]/np.cos(self.thetas), self.NCIs_top[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
-            R_bottom = np.trapz(np.sin(self.thetas)*self.shielding_CO(self.NCOs_bottom[:,None]/np.cos(self.thetas), self.NCIs_bottom[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
-            return (R_top+R_bottom)*rho_temp[0,:]/260.
-        else:
+    def shielding_CO_self(self, NCO):
+        """CO self-shielding factor for CO column densities NCO (cm-2, any shape): interpolated in log-log
+        from the table, 1 below its range and 0 above it."""
+        logN=np.log10(np.maximum(NCO, 1.0e-300)) # empty columns (or round-off below 0) are unshielded
+        return 10.0**np.interp(logN, self.logNCO_table, self.logfCO_table, left=0., right=-np.inf)
 
-            return (self.shielding_CO(self.NCOs_top, self.NCIs_top)  + self.shielding_CO(self.NCOs_bottom, self.NCIs_bottom))*rho_temp[0,:]/260. # Mearth/yr
-
-        
     def shielding_CO(self, NCO, NCI):
+        """CO photodissociation shielding factor along rays with column densities NCO and NCI (cm-2)."""
+        return self.shielding_CO_self(NCO)*np.exp(-NCI*sigma_c1)
 
-        # CI shielding
-        kcI=np.exp(-NCI*sigma_c1)
-        
-        ## CO self-shielding
-        if self.Ntheta>1:
-            kco=np.ones((self.Nz, self.Ntheta)).flatten()
-            NCOflat=NCO.flatten()
-            mask1=(NCOflat>=self.minNCO) & (NCOflat<=self.maxNCO)
-            kco[ mask1]=10.0**self.logfCO(np.log10(NCOflat[mask1]))
-            mask2=( NCOflat<self.minNCO)
-            kco[mask2]=1.0
-            mask3=(NCOflat>self.maxNCO)
-            kco[mask3]=0.0
-            kco.reshape( (self.Nz, self.Ntheta)  )
-
-            return kco.reshape( (self.Nz, self.Ntheta)  )*kcI 
-
-        else:
-            kco=np.ones(self.Nz)
-            mask1=(NCO>=self.minNCO) & (NCO<=self.maxNCO)
-            kco[ mask1]=10.0**self.logfCO(np.log10(NCO[mask1]))
-            mask2=( NCO<self.minNCO)
-            kco[mask2]=1.0
-            mask3=(NCO>self.maxNCO)
-            kco[mask3]=0.0
-
-            return kco*kcI 
+    def Photodissociation_CO(self, rho_temp):
+        """CO photodissociation rate (Mearth/au3/yr) with the current column densities."""
+        f_ph, _ = self.shielding_rates(*self.columns_stacked())
+        return f_ph*rho_temp[0,:]/260.
 
     def R_ion(self):
-        t_ion=1.0040e2 # yr # calculated a priori (consistent with Rollins+2012)
+        """CI photoionisation rate (1/yr) with the current column densities."""
+        _, f_ion = self.shielding_rates(*self.columns_stacked())
+        return f_ion/(2*self.t_ion)
 
-        if self.Ntheta>1.:
-            R_top= np.trapz(np.sin(self.thetas)* np.exp(- self.NCIs_top[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
-            R_bottom=np.trapz(np.sin(self.thetas)* np.exp(- self.NCIs_bottom[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
-        else:
-            R_top    = np.exp(-self.NCIs_top*sigma_c1)
-            R_bottom = np.exp(-self.NCIs_bottom*sigma_c1)
-
-            
-        return (R_top+R_bottom)/(2*t_ion)
+    def columns_stacked(self):
+        return np.stack([self.NCOs_top, self.NCOs_bottom]), np.stack([self.NCIs_top, self.NCIs_bottom])
 
     
     def R_recomb(self, rho_temp):
@@ -426,111 +411,180 @@ class vertical_simulation:
         return R_cr
 
     
+    def column_densities(self, rho_CO, rho_CI):
+        """CO and CI column densities (cm-2) above (index 0) and below (index 1) each cell, excluding the
+        cell itself; the column below crosses the midplane into the other (mirrored) hemisphere.
+        Returns NCOs, NCIs, each of shape (2, Nz)."""
+        out=[]
+        for rho, m in ((rho_CO, 28.), (rho_CI, 12.)):
+            conv=Mearth/au_cm**2./(m*mp)
+            N_tot=2*trapezoid(rho, self.zs)*conv
+            N_top=np.zeros(self.Nz)
+            N_top[:-1]=np.cumsum(rho[:0:-1])[::-1]*self.dz*conv # sum of the cells above
+            N_bottom=N_tot-N_top-rho*self.dz*conv
+            out.append(np.stack([N_top, N_bottom]))
+        return out[0], out[1]
+
     def update_column_densities(self, rho_temp):
+        NCOs, NCIs = self.column_densities(rho_temp[0,:], rho_temp[1,:])
+        self.NCOs_top, self.NCOs_bottom = NCOs
+        self.NCIs_top, self.NCIs_bottom = NCIs
 
-        NCO_tot=2*np.trapz(rho_temp[0,:], self.zs)*Mearth/au_cm**2./(28.*mp)
-        NCI_tot=2*np.trapz(rho_temp[1,:], self.zs)*Mearth/au_cm**2./(12.*mp)
-        # self.NCOs_top=np.cumsum(rho_temp[0,::-1])[::-1]*self.dz*Mearth/au_cm**2./(28.*mp)
-        # self.NCIs_top=np.cumsum(rho_temp[1,::-1])[::-1]*self.dz*Mearth/au_cm**2./(12.*mp)
-        # self.NCOs_bottom=NCO_tot-self.NCOs_top
-        # self.NCIs_bottom=NCI_tot-self.NCIs_top
+    def time_decay(self, t):
+        """Factor by which the fractional luminosity at time t exceeds its value at tf (1 if tcoll<0)."""
+        if self.tcoll<0.:
+            return np.ones_like(t, dtype=float) if np.ndim(t)>0 else 1.0
+        return (1.+self.tf/self.tcoll)/(1.+np.asarray(t, dtype=float)/self.tcoll)
 
-        ### modification to not include the column density contained in cell
-        self.NCOs_top=np.roll( np.cumsum(rho_temp[0,::-1])[::-1]*self.dz*Mearth/au_cm**2./(28.*mp), -1) # roll by one to have column density on top
-        self.NCIs_top=np.roll( np.cumsum(rho_temp[1,::-1])[::-1]*self.dz*Mearth/au_cm**2./(12.*mp), -1) # roll by one to have column density on top
+    def MdotCO_t(self, t):
+        """CO input rate (Mearth/yr) at time t (yr)."""
+        return self.MdotCO_tf*self.time_decay(t)**2.
 
-        self.NCOs_top[-1]=0.
-        self.NCIs_top[-1]=0.
-        
-        self.NCOs_bottom=NCO_tot-self.NCOs_top - rho_temp[0,:]*self.dz*Mearth/au_cm**2./(28.*mp)
-        self.NCIs_bottom=NCI_tot-self.NCIs_top - rho_temp[1,:]*self.dz*Mearth/au_cm**2./(12.*mp)
-        
+    def fir_t(self, t):
+        """Fractional luminosity at time t (yr)."""
+        return self.fir_tf*self.time_decay(t)
+
+    def max_rel_change(self, rho_old, rho_new):
+        """Largest relative change of the CO, CI or CII density over a step, |drho|/max(rho_old, rho_new),
+        among the cells above dt_floor_frac of each species' peak both before and after the step."""
+        r=0.
+        for k in range(rho_new.shape[0]):
+            floor=max(self.dt_floor_frac*rho_new[k,:].max(), 1.0e-300)
+            mask=(rho_new[k,:]>floor) & (rho_old[k,:]>floor)
+            if np.any(mask):
+                r=max(r, np.max(np.abs(rho_new[k,mask]-rho_old[k,mask])/np.maximum(rho_old[k,mask], rho_new[k,mask])))
+        return r
+
     def vertical_evolution(self):
-        ### function to evolve the disc until self.tf
+        ### function to evolve the disc until self.tf with an adaptive timestep:
+        ### after each step dt is rescaled so that the densities change by ~dt_tol per step;
+        ### a step that changes them by more than 2*dt_tol is repeated with a smaller dt.
+        grow_max=1.5    # maximum growth factor of dt between steps
+        shrink_min=0.2  # strongest reduction of dt after a rejected step
 
-    
         self.ts=np.zeros(self.Nt2)
         self.rhos=np.zeros((3, self.Nz,self.Nt2 ))
-        if self.ts_out[0]==0.:
-            self.rhos[:,:,0]=self.rhos0
-            self.ts[0]=0.
-            j=1
-        else:  j=0
 
         rho_temp=self.rhos0*1.0
-        self.update_column_densities(rho_temp)
+        t=0.
+        j=0 # next output epoch
+        dt=min(self.dt_init, self.dt_max)
+        ts_steps=[0.]
+        self.n_rejected=0
 
-        for i in tqdm(range(1,self.Nt)):
-
-
-            ### update column densities
-            self.update_column_densities(rho_temp)
-            
-            # time step
-            rho_temp=self.Rho_next(rho_temp, self.MdotCO[i], self.fir[i], self.ts_sim[i])
-            if self.ts_sim[i]>=self.ts_out[j]:
-                self.ts[j]=self.ts_sim[i]
+        pbar=tqdm(total=self.tf, unit='yr', unit_scale=True)
+        while j<self.Nt2:
+            # save the output epochs reached
+            if self.ts_out[j]<=t*(1.+1.0e-12):
                 self.rhos[:,:,j]=rho_temp*1.
+                self.ts[j]=t
                 j+=1
-            
+                continue
+
+            # shorten the step to land exactly on the next output epoch
+            dt_step=min(dt, self.dt_max)
+            to_output=self.ts_out[j]-t
+            reaches_output=dt_step>=to_output
+            if reaches_output:
+                dt_step=to_output
+
+            self.dt=dt_step
+            rho_new=self.Rho_next(rho_temp, self.MdotCO_t(t+0.5*dt_step), self.fir_t(t+0.5*dt_step), t)
+            r=self.max_rel_change(rho_temp, rho_new)
+
+            if r>2.*self.dt_tol and dt_step>self.dt_min: # too large a change: repeat the step with a smaller dt
+                dt=dt_step*max(shrink_min, self.dt_tol/r)
+                self.n_rejected+=1
+                continue
+
+            rho_temp=rho_new
+            t_new=self.ts_out[j] if reaches_output else t+dt_step
+            pbar.update(t_new-t)
+            t=t_new
+            ts_steps.append(t)
+
+            # next timestep (a step shortened to reach an output does not shrink the following one)
+            dt_next=dt_step*(min(grow_max, self.dt_tol/r) if r>0. else grow_max)
+            dt=max(dt_next, dt) if reaches_output else dt_next
+        pbar.close()
+
+        self.update_column_densities(rho_temp) # column densities of the final state
+        # CO input rate and fractional luminosity at every simulated step
+        self.ts_sim=np.array(ts_steps)
+        self.Nt=self.ts_sim.shape[0]
+        self.MdotCO=self.MdotCO_t(self.ts_sim)
+        self.fir=self.fir_t(self.ts_sim)
         print('simulation finished')
 
 
-
-
     def Rho_next(self, rho_temp, MdotCO, fir, t):
-
+        """Advance the CO, CI and CII densities by self.dt (operator split: transport, then CO input and
+        photodissociation, then ionisation and recombination)."""
         ###########################################
-        ################ viscous evolution
+        ################ viscous evolution (radial loss at a fixed rate, solved exactly)
         ###########################################
         if self.viscous:
-            rho_next=rho_temp - self.dt*self.Viscous_eovlution(rho_temp,t)
+            rho_next=rho_temp*np.exp(-self.dt/self.viscous_tau())
         else:
             rho_next=rho_temp*1.
         ###########################################
-        ############### CO mas input rate
-        ###########################################
-        rho_next[0,:]=rho_next[0,:] + self.dt*self.Gas_input(MdotCO)
-        ###########################################
-        ################ diffusion evolution 
+        ################ diffusion evolution (explicit: dt <= 0.3 dz^2/nu_v)
         ###########################################
         if self.diffusion:
             rho_next=rho_next+self.dt*self.Diffusion(rho_next)
+
+        rho_dot_in=self.Gas_input(MdotCO)
+        f_ion=None
         ###########################################
-        ############## photodissociation
+        ############## CO input + photodissociation
         ###########################################
         if self.photodissociation:
-            R_photodissociation=self.Photodissociation_CO(rho_temp)
-            rho_next[0,:]=rho_next[0,:]-self.dt*R_photodissociation
-            rho_next[1,:]=rho_next[1,:]+12./28.*self.dt*R_photodissociation
+            # Solve drho_CO/dt = rho_dot_in - rho_CO/tau exactly over dt in each cell, with tau (which depends
+            # on the CO and CI columns through shielding) evaluated at the mid-step state.
+            rho_CO_start=rho_next[0,:].copy()
+            rho_CI_start=rho_next[1,:].copy()
+
+            # predictor: shielding including this step's input
+            f_ph, _ = self.shielding_rates(*self.column_densities(rho_CO_start+self.dt*rho_dot_in, rho_CI_start))
+            rho_CO_end, rho_CO_destroyed = self.CO_exact_step(rho_CO_start, rho_dot_in, f_ph)
+
+            # corrector: shielding at the mid-step state
+            rho_CO_mid=0.5*(rho_CO_start+rho_CO_end)
+            rho_CI_mid=rho_CI_start+0.5*rho_CO_destroyed*muc1co
+            f_ph, f_ion = self.shielding_rates(*self.column_densities(rho_CO_mid, rho_CI_mid))
+            rho_CO_end, rho_CO_destroyed = self.CO_exact_step(rho_CO_start, rho_dot_in, f_ph)
+
+            rho_next[0,:]=rho_CO_end
+            rho_next[1,:]=rho_CI_start+rho_CO_destroyed*muc1co
+        else:
+            rho_next[0,:]=rho_next[0,:]+self.dt*rho_dot_in
 
         ###########################################
-        ############## photodissociation
+        ############## ionisation and recombination
         ###########################################
-        if self.ionization:
-            r_ionization=rho_temp[1,:]*self.R_ion()
-            r_recomb=rho_temp[2,:]*self.R_recomb(rho_temp)
-            rho_next[1,:]=rho_next[1,:]+self.dt*(r_recomb-r_ionization)
-            rho_next[2,:]=rho_next[2,:]-self.dt*(r_recomb-r_ionization)
-
-        if self.cr_ion:
-
-            r_ion_cr = rho_temp[1,:]*self.R_ion_CR_C() 
-
-            rho_next[1,:]=rho_next[1,:]+self.dt*(-r_ion_cr)
-            rho_next[2,:]=rho_next[2,:]-self.dt*(-r_ion_cr)
+        # Solved exactly over dt for fixed rate coefficients: an explicit update becomes unstable
+        # (CII oscillates and diverges) once dt exceeds the recombination time 1/(alpha*n_e).
+        if self.ionization or self.cr_ion:
+            k_ion=0.
+            if self.ionization:
+                if f_ion is None: # CI shielding from the columns after transport
+                    _, f_ion = self.shielding_rates(*self.column_densities(rho_next[0,:], rho_next[1,:]))
+                k_ion=k_ion+f_ion/(2*self.t_ion)                  # photoionisation, 1/yr
+            if self.cr_ion: k_ion=k_ion+self.R_ion_CR_C()         # cosmic-ray induced ionisation, 1/yr
+            c_rec=self.recomb_coeff() if self.ionization else 0.  # recombination: dRho_CII/dt = -c_rec*Rho_CII**2
+            rho_next[1,:], rho_next[2,:] = self.ionization_exact_step(rho_next[1,:], rho_next[2,:], k_ion, c_rec)
 
         ###########################################
         ############## CO reformation
         ###########################################
         if self.co_reformation:
-            Rn_CI, Rn_CII=self.R_CO_reformation(rho_temp)
-            # cap at the reservoir actually available at the start of the step (rho_temp): otherwise an
+            Rn_CI, Rn_CII=self.R_CO_reformation(rho_next)
+            # cap at the reservoir actually available after the previous operator-split substeps (rho_next): otherwise an
             # unresolved (large dt*rate) step can consume more C/O than exists, get silently clipped to
             # zero by the floor below, while the corresponding CO mass gain was already added in full,
             # manufacturing mass out of nothing and driving a runaway
-            dCI=np.minimum(self.dt*Rn_CI*(12.*mp)*au_cm**3./Mearth, rho_temp[1,:])
-            dCII=np.minimum(self.dt*Rn_CII*(12.*mp)*au_cm**3./Mearth, rho_temp[2,:])
+            dCI=np.minimum(self.dt*Rn_CI*(12.*mp)*au_cm**3./Mearth, rho_next[1,:])
+            dCII=np.minimum(self.dt*Rn_CII*(12.*mp)*au_cm**3./Mearth, rho_next[2,:])
 
             rho_next[0,:]=rho_next[0,:]+(dCI+dCII)*(28./12.)
             rho_next[1,:]=rho_next[1,:]-dCI
@@ -542,8 +596,8 @@ class vertical_simulation:
         if self.carbon_capture:
             Rcap=self.R_c_capture(fir)*self.pcapture # yr-1
             # same reservoir cap as CO reformation above, for the same reason
-            dCI_cap=np.minimum(self.dt*rho_temp[1,:]*Rcap, rho_temp[1,:])
-            dCII_cap=np.minimum(self.dt*rho_temp[2,:]*Rcap, rho_temp[2,:])
+            dCI_cap=np.minimum(self.dt*rho_next[1,:]*Rcap, rho_next[1,:])
+            dCII_cap=np.minimum(self.dt*rho_next[2,:]*Rcap, rho_next[2,:])
 
             rho_next[1,:]=rho_next[1,:]-dCI_cap
             rho_next[2,:]=rho_next[2,:]-dCII_cap
@@ -551,6 +605,44 @@ class vertical_simulation:
         rho_next[rho_next<0.]=0.
 
         return rho_next
+
+    def CO_exact_step(self, rho_CO_start, rho_dot_in, f_ph):
+        """Exact solution of drho_CO/dt = rho_dot_in - rho_CO/tau over self.dt, with tau=260 yr/f_ph fixed
+        (f_ph: shielding factor summed over both sides, 2 when unshielded).
+        Returns rho_CO at the end of the step and the rho_CO destroyed during it."""
+        tau=260./np.maximum(f_ph, 1.0e-300) # yr
+        f=-np.expm1(-self.dt/tau)   # 1 - exp(-dt/tau), accurate when dt/tau is tiny
+        rho_CO_end=rho_CO_start*(1.-f)+rho_dot_in*tau*f
+        rho_CO_destroyed=rho_CO_start+self.dt*rho_dot_in-rho_CO_end
+        return rho_CO_end, rho_CO_destroyed
+
+    def recomb_coeff(self):
+        # recombination rate per unit CII mass density: R_recomb(rho) = recomb_coeff()*rho_CII  (1/yr per Mearth/au3)
+        return f_alpha_R(self.Tb)*Mearth/au_cm**3./(12.*mp)*year_s
+
+    def ionization_exact_step(self, rho_CI, rho_CII, k_ion, c_rec):
+        """Exact solution over self.dt of dRho_CII/dt = k_ion*Rho_CI - c_rec*Rho_CII**2 with the total carbon
+        Rho_CI+Rho_CII fixed (a Riccati equation; electrons come from carbon, so n_e = n_CII).
+        Returns the new CI and CII densities; both stay non-negative and carbon is conserved."""
+        rho_C=rho_CI+rho_CII
+        k=np.broadcast_to(np.asarray(k_ion, dtype=float), rho_C.shape)
+        a=k*rho_C # dRho_CII/dt = a - k*Rho_CII - c*Rho_CII**2
+        D=np.sqrt(k**2+4.*a*c_rec)
+        rho_CII_new=np.empty_like(rho_C)
+
+        ok=D>0.
+        # equilibrium written as 2a/(k+D) to avoid cancellation when 4ac << k**2
+        rho_eq=2.*a[ok]/(k[ok]+D[ok])
+        u0=rho_CII[ok]-rho_eq
+        one_minus_E=-np.expm1(-D[ok]*self.dt)
+        rho_CII_new[ok]=rho_eq+D[ok]*u0*(1.-one_minus_E)/(D[ok]+c_rec*u0*one_minus_E)
+
+        # no ionisation and no CII (D=0): nothing changes; no ionisation with CII: pure recombination
+        no=~ok
+        rho_CII_new[no]=rho_CII[no]/(1.+c_rec*rho_CII[no]*self.dt)
+
+        rho_CII_new=np.clip(rho_CII_new, 0., rho_C)
+        return rho_C-rho_CII_new, rho_CII_new
         
     def plot_panels(self, ts_plot=None, cmap='magma'):
 
@@ -561,12 +653,11 @@ class vertical_simulation:
         cmap=plt.get_cmap('magma')
         vmin=0.1
         vmax=0.8
+        if ts_plot is None:
+            ts_plot=np.logspace(3, int(np.log10(self.tf)), int(np.log10(self.tf))-3+1)
         Ntplot=len(ts_plot)
         major_ticks_x=np.arange(0., 10.0, 2.0)
         minor_ticks_x=np.arange(0., 10.0, 0.5)
-
-        if ts_plot is None:
-            ts_plot=np.logspace(3, int(np.log10(self.tf)), int(np.log10(self.tf))-3+1)
 
         fig=plt.figure(figsize=(8,5.))
         ax1=fig.add_subplot(231)

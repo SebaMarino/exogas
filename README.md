@@ -6,7 +6,6 @@ Exogas is a python package to simulate the evolution of gas in a debris disc inc
 - CO photodissociation
 - self-shielding
 - carbon shielding
-- (optional and under testing) carbon capture and CO reformation
 
 It has two different modules. One for modelling the radial evolution
 and another to model the vertical evolution at the belt centre.
