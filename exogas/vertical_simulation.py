@@ -12,7 +12,7 @@ from exogas.functions_misc import *
 
 class vertical_simulation:
 
-    def __init__(self, Mstar=None, Lstar=None, Nz=None, zmax_to_H=None, T=None, rbelt=None, width=None, MdotCO=None,  alphar=None, alphav=None, mu0=None,ts_out=None, dt0=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None, Ntheta=None, fir=None, fco=None, tcoll=None): #Ntout=None
+    def __init__(self, Mstar=None, Lstar=None, Nz=None, zmax_to_H=None, T=None, rbelt=None, width=None, MdotCO=None,  alphar=None, alphav=None, mu0=None,ts_out=None, dt0=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None, carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None): #Ntout=None
 
 
         # fco=None, fir=None, fion=None, mu0=None, Sigma_floor=None, rc=None,  tf=None, dt0=None, verbose=True, dt_skip=10, diffusion=True, photodissociation=True, carbon_capture=False, pcapture=None, MdotCO=None, tcoll=None, co_reformation=False,  preform=None, mixed=True):
@@ -50,8 +50,7 @@ class vertical_simulation:
 
         default_Ntheta=10
         default_k_reform=1.0e-17 # cm3 s-1, free rate constant for gas-phase CO reformation, C+O -> CO
-        # default_pcapture=1.
-        # default_preform=1.
+        default_pcapture=1. # probability that a dust grain captures a carbon atom (CI or CII) upon collision
         
         ### system
         self.Mstar=Mstar if Mstar is not None else default_Mstar
@@ -103,7 +102,9 @@ class vertical_simulation:
         self.cr_ion=cr_ion
         self.co_reformation=co_reformation
         self.k_reform=k_reform if (k_reform is not None and k_reform>=0.) else default_k_reform
-        
+        self.carbon_capture=carbon_capture
+        self.pcapture=pcapture if (pcapture is not None and pcapture>=0. and pcapture<=1.) else default_pcapture
+
         #### temperature and viscosity at the belt center
         if T==None or T<=0.0:
             self.Tb=278.3*(self.Lstar**0.25)*self.rbelt**(-0.5) # K # Temperature at belt
@@ -259,6 +260,8 @@ class vertical_simulation:
             print('T = %1.1f K'%(self.Tb))
             if self.co_reformation:
                 print('CO reformation on, k_reform = %1.1e cm3/s, estimated reformation timescale = %1.1e yr'%(self.k_reform, self.t_reform))
+            if self.carbon_capture:
+                print('carbon capture on, pcapture = %1.2f'%(self.pcapture))
     ##############################################
     ################ METHODS ###################
     ##############################################
@@ -381,6 +384,18 @@ class vertical_simulation:
 
         return Rn_CI, Rn_CII # yr-1 cm-3
 
+    def R_c_capture(self, fir):
+        # kinetic-theory collision rate between a carbon atom and dust grains: n_d(0)*sigma_d * v_th,C, evaluated at
+        # the belt center (r=rbelt, z=0). n_d*sigma_d (total grain cross-sectional area per unit volume) is derived
+        # from fir via two Gaussian normalizations: fir=sigma_tot/(4 pi rbelt^2) is converted to the peak (r=rbelt)
+        # face-on optical depth of the belt using its radial width (sig_belt), then to a midplane volume quantity
+        # using the vertical dust scale height (taken equal to the gas scale height, self.H); the relative velocity
+        # is taken to be the carbon thermal speed, since gas and dust share the same bulk orbital motion and it is
+        # the random/thermal motion that drives collisions
+        v_th_C = np.sqrt(8.*kb*self.Tb/(np.pi*12.*mp)) # m/s
+        v_th_C_au_yr = v_th_C*year_s/au_m # au/yr
+        return v_th_C_au_yr * fir * self.rbelt / (np.pi * self.sig_belt * self.H) # yr-1
+
     def R_ion_CR_C(self):
 
         # estimate effect cosmic ray ionization could have via the Prasad-Tarafdar mechanism. For that we assume nh2/(nco+ncI+ncII)=1e4
@@ -452,7 +467,7 @@ class vertical_simulation:
             self.update_column_densities(rho_temp)
             
             # time step
-            rho_temp=self.Rho_next(rho_temp, self.MdotCO[i], self.ts_sim[i])
+            rho_temp=self.Rho_next(rho_temp, self.MdotCO[i], self.fir[i], self.ts_sim[i])
             if self.ts_sim[i]>=self.ts_out[j]:
                 self.ts[j]=self.ts_sim[i]
                 self.rhos[:,:,j]=rho_temp*1.
@@ -463,7 +478,7 @@ class vertical_simulation:
 
 
 
-    def Rho_next(self, rho_temp, MdotCO,t):
+    def Rho_next(self, rho_temp, MdotCO, fir, t):
 
         ###########################################
         ################ viscous evolution
@@ -520,6 +535,18 @@ class vertical_simulation:
             rho_next[0,:]=rho_next[0,:]+(dCI+dCII)*(28./12.)
             rho_next[1,:]=rho_next[1,:]-dCI
             rho_next[2,:]=rho_next[2,:]-dCII
+
+        ###########################################
+        ############## carbon capture by dust grains
+        ###########################################
+        if self.carbon_capture:
+            Rcap=self.R_c_capture(fir)*self.pcapture # yr-1
+            # same reservoir cap as CO reformation above, for the same reason
+            dCI_cap=np.minimum(self.dt*rho_temp[1,:]*Rcap, rho_temp[1,:])
+            dCII_cap=np.minimum(self.dt*rho_temp[2,:]*Rcap, rho_temp[2,:])
+
+            rho_next[1,:]=rho_next[1,:]-dCI_cap
+            rho_next[2,:]=rho_next[2,:]-dCII_cap
 
         rho_next[rho_next<0.]=0.
 
