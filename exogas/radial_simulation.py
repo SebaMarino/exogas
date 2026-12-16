@@ -48,8 +48,14 @@ class radial_simulation:
         cut-off radius of the initial surface density in au.
     ts_out: numpy array 
         epochs that we want to obtain.
-    dt0: float
-        maximum timestep in yr (default 300).
+    dt0: float or None
+        optional cap on the timestep in yr (default None: no cap beyond the stability limit dt_vis).
+    dt_tol: float
+        target maximum relative change of the CO and C surface densities per step (adaptive timestep).
+    dt_max: float
+        largest timestep allowed in yr: dt_vis, or dt0 if smaller.
+    dt_floor_frac: float
+        cells with surface densities below this fraction of the peak do not limit the timestep.
     dt_frac: float
         timestep as a fraction of the viscous timescale across the innermost radial cell (0.02).
     dt_vis: float
@@ -75,17 +81,17 @@ class radial_simulation:
     nus_au2_yr: 1d numpy array
         viscosity in units of au**2/yr.
     dt: float
-        timestep used to evolve the system.
+        current timestep in yr (adaptive; after a simulation, the last one used).
     Nt: int
-        total number of steps.
+        number of simulated epochs (steps + 1), set by viscous_evolution.
+    n_rejected: int
+        number of steps repeated with a smaller timestep, set by viscous_evolution.
     ts_sim: 1d numpy array
-        array of Nt simulated epochs.
-    MdotCO: float
-        CO input rate in units of Mearth/yr.
+        simulated epochs (the output epochs ts_out before viscous_evolution runs).
+    MdotCO: 1d numpy array
+        CO input rate in units of Mearth/yr at the epochs ts_sim (see MdotCO_t).
     fir: 1d numpy array
-        array of fractional luminosities as a function of time.
-    ts_sim: 1d numpy array
-        array of Nt simulated epochs.
+        fractional luminosity at the epochs ts_sim (see fir_t).
     log10tau_interp: function
         function that returns the CO photodissociation timescale.
     diffusion: boolean
@@ -103,7 +109,7 @@ class radial_simulation:
     Sigma0: 2d numpy array (2, Nr)
         Initial surface density
     ts: 1d numpy array
-        array of exact output epochs (differ by dt with respect ts_out)
+        output epochs (equal to ts_out: the timestep is adjusted to land on them)
     Sigma_g: Nd numpy array (2, Nr, Nt2)
         array containing the surface density of CO and C as a function of radius and time
     mixed: boolean, optional
@@ -134,7 +140,7 @@ class radial_simulation:
 
     """
 
-    def __init__(self, Mstar=None, Lstar=None, rmin=None, resolution=None, rmax0=None, rbelt=None, width=None, fir=None, fco=None, alpha=None, fion=None, mu0=None, Sigma_floor=None, rc=None,  ts_out=None, dt0=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, carbon_capture=False, pcapture=None, MdotCO=None, tcoll=None, co_reformation=False,  preform=None, mixed=False):
+    def __init__(self, Mstar=None, Lstar=None, rmin=None, resolution=None, rmax0=None, rbelt=None, width=None, fir=None, fco=None, alpha=None, fion=None, mu0=None, Sigma_floor=None, rc=None,  ts_out=None, dt0=None, dt_tol=None, verbose=True, viscous=True, diffusion=True, photodissociation=True, carbon_capture=False, pcapture=None, MdotCO=None, tcoll=None, co_reformation=False,  preform=None, mixed=False):
         """
         Parameters
         ----------
@@ -169,7 +175,9 @@ class radial_simulation:
         tf: float, optional
              simulation final time in yr.
         dt0: float, optional
-             maximum timestep in yr (default 300). The timestep is the smaller of dt0 and 0.02 times the viscous timescale across the innermost radial cell (the stability limit of the viscous evolution and diffusion). Larger dt0 values speed up the simulation but reduce the accuracy of the carbon evolution, especially at low alpha.
+             optional cap on the timestep in yr. The timestep is adaptive (see dt_tol) and never exceeds 0.02 times the viscous timescale across the innermost radial cell (the stability limit of the explicit viscous evolution and diffusion). By default (None) there is no other cap.
+        dt_tol: float, optional
+             target maximum relative change of the CO and C surface densities per step (default 0.01). Smaller values are more accurate and slower; errors scale roughly linearly with dt_tol.
         verbose: boolean, optional
              whether to print or not some values.
         diffusion: boolean, optional
@@ -223,7 +231,8 @@ class radial_simulation:
 
         ##  simulation parameters
         default_tf=1.0e7 # yr
-        default_dt0=300. # yr (maximum dt; the actual dt can be smaller, set by the viscous timescale of the innermost cell)
+        default_dt0=None # yr, optional cap on the timestep (None: no cap beyond the viscous stability limit)
+        default_dt_tol=0.01 # maximum relative change of the surface densities per step (adaptive timestep)
         default_Ntout=11
         default_ts_out=np.linspace(0., default_tf, default_Ntout)
 
@@ -287,7 +296,11 @@ class radial_simulation:
         self.Nt2=self.ts_out.shape[0]
         self.tf=self.ts_out[-1]
         self.dt0=dt0 if dt0 is not None else default_dt0
-        self.dt_frac=0.02 # timestep as a fraction of the viscous timescale across the innermost cell
+        self.dt_tol=dt_tol if dt_tol is not None else default_dt_tol
+        self.dt_frac=0.02 # maximum timestep as a fraction of the viscous timescale across the innermost cell (stability)
+        self.dt_floor_frac=1.0e-3 # cells below this fraction of the peak surface density do not limit the timestep
+        self.dt_init=1.0 # yr, first timestep
+        self.dt_min=1.0e-6 # yr, steps this short are always accepted (guarantees progress)
         
         ################################
         #### calculate basic properties of the simulation
@@ -333,57 +346,38 @@ class radial_simulation:
         self.nus_au2_yr=self.nus*year_s/(au_m**2.0)
 
         
-        #### timestep: a fraction of the viscous timescale across the innermost (shortest) cell, which keeps
-        #### the explicit viscous evolution and diffusion stable, capped at dt0. Photodissociation is integrated
-        #### exactly, so it sets no stability limit, but the build-up of carbon and its shielding of CO need
-        #### dt0 <~ 300 yr to be accurate (dt_vis grows as 1/alpha and reaches ~1e5 yr at alpha=1e-4).
+        #### adaptive timestep: each step is chosen so that Sigma_CO and Sigma_C change by at most ~dt_tol
+        #### (relative) in the cells above dt_floor_frac of their peak, and never exceeds dt_max:
+        #### dt_frac times the viscous timescale across the innermost (shortest) cell, which keeps the
+        #### explicit viscous evolution and diffusion stable, and dt0 if given. Steps are also shortened
+        #### to land exactly on the output epochs ts_out.
         self.dt_vis=self.dt_frac*self.grid.hs[0]**2./self.nus_au2_yr[0] # yr
-        if self.viscous or self.diffusion:
-            self.dt=min(self.dt_vis, self.dt0)
-        else: # no transport, so no stability limit
-            self.dt=self.dt0
+        self.dt_max=self.dt_vis if (self.viscous or self.diffusion) else np.inf # no transport: no stability limit
+        if self.dt0 is not None:
+            self.dt_max=min(self.dt_max, self.dt0)
+        self.dt=min(self.dt_init, self.dt_max) # current timestep, updated during the simulation
 
-
-        if self.ts_out[0]==0.:
-            i_epoch=1
-        else: i_epoch=0
-        if self.ts_out[i_epoch]<=self.dt:
-            #sys.exit('1st output epoch >0 and shorter than simulation timestep = %1.1e yr'%(self.dt))
-            print('1st or 2nd output epoch is shorter than default simulation timestep of %1.1e yr'%(self.dt))
-            print('lowering the timestep to %1.1e yr'%self.ts_out[i_epoch])
-            self.dt=self.ts_out[i_epoch]
-
-        # shrink dt slightly so that it divides tf exactly and ts_sim matches the simulated time
-        self.Nt=int(np.ceil(self.tf/self.dt*(1.-1.0e-12)))+1
-        self.dt=self.tf/(self.Nt-1)
-        self.ts_sim=np.linspace(0.0, self.tf, self.Nt)
-        
-        #### CO input rate
-        if MdotCO==None: # calculate Mdot CO based on fir
+        #### CO input rate and fractional luminosity (functions of time: MdotCO_t and fir_t)
+        self.fir_tf=self.fir # value at t=tf (constant if tcoll<0)
+        if MdotCO is None: # calculate Mdot CO based on fir
             if self.tcoll<0.:
                 print('fixed CO input rate based on constant fractional luminosity')
-                MdotCO_fixed= self.fco* 1.2e-3 * self.rbelt**1.5 / self.widthc  * self.fir**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
-                self.MdotCO=MdotCO_fixed*np.ones(self.Nt)
-                self.fir=self.fir*np.ones(self.Nt)
             else:
                 print('varying CO input rate based on final fractional luminosity and tcoll given by the user')
-                MdotCO_final= self.fco* 1.2e-3 * self.rbelt**1.5 / self.widthc  * self.fir**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
-                self.MdotCO=MdotCO_final*(1.+self.tf/self.tcoll)**2./(1.+self.ts_sim/self.tcoll)**2.
-                self.fir=self.fir*(1.+self.tf/self.tcoll)/(1.+self.ts_sim/self.tcoll)
-
-        elif MdotCO>0.: 
+            self.MdotCO_tf= self.fco* 1.2e-3 * self.rbelt**1.5 / self.widthc  * self.fir_tf**2. * self.Lstar * self.Mstar**(-0.5) # Mearth/ yr
+        elif MdotCO>0.:
             if self.tcoll<0.:
                 print('fixed CO input rate based on Mdot given by the user')
-                self.MdotCO=np.ones(self.Nt)*MdotCO
-                self.fir=self.fir*np.ones(self.Nt)
-
             else:
                 print('varying CO input rate based on final Mdot and tcoll given by the user')
-                self.MdotCO=MdotCO*(1.+self.tf/self.tcoll)**2./(1.+self.ts_sim/self.tcoll)**2.
-                self.fir=self.fir*(1.+self.tf/self.tcoll)/(1.+self.ts_sim/self.tcoll)
-
+            self.MdotCO_tf=MdotCO
         else:
             raise ValueError('input MdotCO must be a float greater than zero')
+
+        # sampled at the output epochs until the simulation runs, then at every simulated step (ts_sim)
+        self.ts_sim=self.ts_out*1.
+        self.MdotCO=self.MdotCO_t(self.ts_sim)
+        self.fir=self.fir_t(self.ts_sim)
 
 
         ##########################################
@@ -407,12 +401,11 @@ class radial_simulation:
             print('Rmin = %1.1f au'%(self.grid.rmin))
             print('Rmax = %1.1f au'%(self.grid.rmax))
             print('Nr = %i'%(self.grid.Nr))
-            print('Nt simulation=%i'%self.Nt)
-            print('simulation timestep = %1.1f yr'%self.dt)
+            print('adaptive timestep: maximum relative change per step = %1.1e, maximum timestep = %1.1e yr'%(self.dt_tol, self.dt_max))
             print('viscous timescale to cross one radial bin = %1.1f yr'%(self.grid.hs[0]**2./self.nus_au2_yr[0]))
             print('tvis = %1.1e yr'%self.tvis)
-            print('Mdot CO at t=0 is %1.1e Mearth/yr'%(self.MdotCO[0]))
-            print('Mdot CO at t=tf is %1.1e Mearth/yr'%(self.MdotCO[-1]))
+            print('Mdot CO at t=0 is %1.1e Mearth/yr'%(self.MdotCO_t(0.)))
+            print('Mdot CO at t=tf is %1.1e Mearth/yr'%(self.MdotCO_t(self.tf)))
 
         #### initial condition
         self.Sigma0=np.zeros((2, Nr))
@@ -588,34 +581,95 @@ class radial_simulation:
 
         return Sdot_comets
 
-    def viscous_evolution(self):
-        ### function to evolve the disc until self.tf
+    def time_decay(self, t):
+        """Factor by which the fractional luminosity at time t exceeds its value at tf (1 if tcoll<0)."""
+        if self.tcoll<0.:
+            return np.ones_like(t, dtype=float) if np.ndim(t)>0 else 1.0
+        return (1.+self.tf/self.tcoll)/(1.+np.asarray(t, dtype=float)/self.tcoll)
 
+    def MdotCO_t(self, t):
+        """CO input rate (Mearth/yr) at time t (yr)."""
+        return self.MdotCO_tf*self.time_decay(t)**2.
+
+    def fir_t(self, t):
+        """Fractional luminosity at time t (yr)."""
+        return self.fir_tf*self.time_decay(t)
+
+    def max_rel_change(self, Sigma_old, Sigma_new):
+        """Largest relative change of Sigma_CO or Sigma_C over a step, |dSigma|/max(Sigma_old, Sigma_new),
+        among the cells above dt_floor_frac of each species' peak both before and after the step
+        (gas appearing in an empty cell, e.g. at the start, would otherwise give a change of 1 for any dt)."""
+        r=0.
+        for k in range(Sigma_new.shape[0]):
+            floor=max(self.dt_floor_frac*Sigma_new[k,:].max(), 1.0e-300)
+            mask=(Sigma_new[k,:]>floor) & (Sigma_old[k,:]>floor)
+            if np.any(mask):
+                r=max(r, np.max(np.abs(Sigma_new[k,mask]-Sigma_old[k,mask])/np.maximum(Sigma_old[k,mask], Sigma_new[k,mask])))
+        return r
+
+    def viscous_evolution(self):
+        ### function to evolve the disc until self.tf with an adaptive timestep:
+        ### after each step dt is rescaled so that the surface densities change by ~dt_tol per step;
+        ### a step that changes them by more than 2*dt_tol is repeated with a smaller dt.
+        grow_max=1.5    # maximum growth factor of dt between steps
+        shrink_min=0.2  # strongest reduction of dt after a rejected step
 
         self.ts=np.zeros(self.Nt2)
         self.Sigma_g=np.zeros((2,self.grid.Nr,self.Nt2))
-    
-        if self.ts_out[0]==0.:
-            self.Sigma_g[:,:,0]=self.Sigma0
-            self.ts[0]=0.
-            j=1
-        else:  j=0
-    
-            
-        Sigma_temp=self.Sigma0*1.0
 
-        for i in tqdm(range(1,self.Nt)):
+        Sigma_temp=self.Sigma0*1.0
+        t=0.
+        j=0 # next output epoch
+        dt=min(self.dt_init, self.dt_max)
+        ts_steps=[0.]
+        self.n_rejected=0
+
+        pbar=tqdm(total=self.tf, unit='yr', unit_scale=True)
+        while j<self.Nt2:
+            # save the output epochs reached
+            if self.ts_out[j]<=t*(1.+1.0e-12):
+                self.Sigma_g[:,:,j]=Sigma_temp*1.
+                self.ts[j]=t
+                j+=1
+                continue
+
+            # shorten the step to land exactly on the next output epoch
+            dt_step=min(dt, self.dt_max)
+            to_output=self.ts_out[j]-t
+            reaches_output=dt_step>=to_output
+            if reaches_output:
+                dt_step=to_output
+
             # mus follows the gas composition, but the viscosity (self.nus) deliberately stays fixed at its
             # initial value (set with mu0 in __init__). mus is kept up to date for possible future use.
             mask_m=np.sum(Sigma_temp, axis=0)>0.0
             self.mus[mask_m]=(Sigma_temp[0,mask_m]+Sigma_temp[1,mask_m]*(1.+16./12.))/(Sigma_temp[0,mask_m]/28.+Sigma_temp[1,mask_m]/6.) # Sigma+Oxigen/(N)
-    
-            Sigma_temp=self.Sigma_next(Sigma_temp, self.MdotCO[i], self.fir[i])
-            
-            if self.ts_sim[i]>=self.ts_out[j]:
-                self.Sigma_g[:,:,j]=Sigma_temp*1.
-                self.ts[j]=self.ts_sim[i]
-                j+=1
+
+            self.dt=dt_step
+            Sigma_new=self.Sigma_next(Sigma_temp, self.MdotCO_t(t+dt_step), self.fir_t(t+dt_step))
+            r=self.max_rel_change(Sigma_temp, Sigma_new)
+
+            if r>2.*self.dt_tol and dt_step>self.dt_min: # too large a change: repeat the step with a smaller dt
+                dt=dt_step*max(shrink_min, self.dt_tol/r)
+                self.n_rejected+=1
+                continue
+
+            Sigma_temp=Sigma_new
+            t_new=self.ts_out[j] if reaches_output else t+dt_step
+            pbar.update(t_new-t)
+            t=t_new
+            ts_steps.append(t)
+
+            # next timestep (a step shortened to reach an output does not shrink the following one)
+            dt_next=dt_step*(min(grow_max, self.dt_tol/r) if r>0. else grow_max)
+            dt=max(dt_next, dt) if reaches_output else dt_next
+        pbar.close()
+
+        # CO input rate and fractional luminosity at every simulated step
+        self.ts_sim=np.array(ts_steps)
+        self.Nt=self.ts_sim.shape[0]
+        self.MdotCO=self.MdotCO_t(self.ts_sim)
+        self.fir=self.fir_t(self.ts_sim)
         print('simulation finished')
         # return Sigma_g, ts2
 

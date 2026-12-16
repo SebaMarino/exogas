@@ -23,6 +23,9 @@ ACCURACY_CASES = {
     'Mdot1e-5_alpha1e-2': dict(MdotCO=1e-5, alpha=1e-2),
     'Mdot1e-3_alpha1e-2': dict(MdotCO=1e-3, alpha=1e-2),
     'Mdot1e-4_alpha1e-3': dict(MdotCO=1e-4, alpha=1e-3),
+    # low viscosity: the stability limit allows ~1e5 yr steps, so the adaptive step alone must keep
+    # the carbon build-up accurate (it failed with fixed steps at the stability limit)
+    'Mdot1e-4_alpha1e-4': dict(MdotCO=1e-4, alpha=1e-4),
 }
 
 

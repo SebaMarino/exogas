@@ -15,19 +15,8 @@ PEAK_RTOL = 0.10    # Sigma(r) wherever it is above 10% of that epoch's peak
 CORE_RTOL = 0.03    # Sigma(r) wherever it is above 50% of that epoch's peak
 MIN_EPOCHS = 10     # matched output epochs required for a meaningful comparison
 
-INNER_FRONT = pytest.mark.xfail(strict=True, reason=(
-    'Known issue: at the default dt=300 yr, carbon at 2-30 au is up to ~12% off while the inner '
-    'disc first fills (t < 2e5 yr). To be fixed by an adaptive timestep; then remove this marker.'))
-KNOWN_PROFILE_ISSUES = {('Mdot1e-5_alpha1e-2', 'C'), ('Mdot1e-3_alpha1e-2', 'C')}
-
-
-def params(known_issues=()):
-    return [pytest.param(name, species, id='%s-%s' % (name, species),
-                         marks=[pytest.mark.slow] + ([INNER_FRONT] if (name, species) in known_issues else []))
-            for name in cases.ACCURACY_CASES for species in ('CO', 'C')]
-
-
-PARAMS = params()
+PARAMS = [pytest.param(name, species, marks=pytest.mark.slow, id='%s-%s' % (name, species))
+          for name in cases.ACCURACY_CASES for species in ('CO', 'C')]
 
 _runs = {}
 
@@ -55,7 +44,7 @@ def test_total_mass_matches_reference(name, species):
     np.testing.assert_allclose(M, Mref, rtol=MASS_RTOL)
 
 
-@pytest.mark.parametrize('name,species', params(KNOWN_PROFILE_ISSUES))
+@pytest.mark.parametrize('name,species', PARAMS)
 def test_surface_density_matches_reference(name, species):
     sim, ref, k = compare(name)
     i = 0 if species == 'CO' else 1

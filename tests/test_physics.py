@@ -88,6 +88,19 @@ def test_mass_budget_without_transport(MdotCO):
     np.testing.assert_allclose(MCO[k] + MC[k] / muc1co, MdotCO * sim.ts[k], rtol=1e-3)
 
 
+def test_time_varying_input_budget():
+    """With tcoll>0 the CO input decays as (1+t/tcoll)^-2; with no transport the CO+C budget
+    must follow its analytic integral, which tests MdotCO(t) and the adaptive steps together."""
+    tcoll, Mdot_tf = 1.0e5, 1e-6
+    sim = run_radial(**dict(cases.RADIAL_BASE, MdotCO=Mdot_tf, alpha=1e-2, tcoll=tcoll, viscous=False,
+                            diffusion=False, ts_out=np.linspace(0., 1.0e6, 6)))
+    MCO, MC = radial_masses(sim)
+    t, tf = sim.ts, sim.tf
+    expected = Mdot_tf * (1 + tf / tcoll)**2 * tcoll * (1 - 1 / (1 + t / tcoll))
+    np.testing.assert_allclose(MCO[1:] + MC[1:] / muc1co, expected[1:], rtol=0.02)
+    np.testing.assert_allclose(sim.MdotCO_t(sim.ts_sim), sim.MdotCO)
+
+
 def test_unshielded_co_equilibrium():
     """Unshielded CO with no transport: M_CO(t) = Mdot*tau*(1 - exp(-t/tau)), tau ~ 130 yr."""
     Mdot = 1e-12  # far too little gas for any shielding
@@ -104,9 +117,8 @@ def test_radial_output_is_finite_nonnegative_and_on_time():
     sim = run_radial(**cases.SNAPSHOT_RADIAL)
     assert np.all(np.isfinite(sim.Sigma_g))
     assert np.all(sim.Sigma_g >= 0.0)
-    # each output is the first step at or after the requested epoch
-    assert np.all(sim.ts >= sim.ts_out - 1e-9)
-    assert np.all(sim.ts - sim.ts_out <= sim.dt * (1 + 1e-9))
+    # the adaptive timestep lands exactly on the requested epochs
+    np.testing.assert_allclose(sim.ts, sim.ts_out, rtol=1e-12, atol=0)
     # gas is released, so the total mass must grow
     MCO, MC = radial_masses(sim)
     assert np.all(np.diff(MCO + MC) > 0)

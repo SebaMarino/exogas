@@ -36,14 +36,14 @@ def make_reference(name):
     sim = run_radial(**cases.accuracy_kwargs(name, dt0=cases.REFERENCE_DT))
     np.savez_compressed(data_path('reference_%s.npz' % name), ts=sim.ts, Sigma_g=sim.Sigma_g,
                         rs=sim.grid.rs, hs=sim.grid.hs, dt=sim.dt, commit=git_commit())
-    return name, sim.dt
+    return name, sim.Nt
 
 
 def make_snapshots():
     sim = run_radial(**cases.SNAPSHOT_RADIAL)
     np.savez_compressed(data_path('snapshot_radial.npz'), ts=sim.ts, Sigma_g=sim.Sigma_g,
                         rs=sim.grid.rs, commit=git_commit())
-    print('wrote snapshot_radial.npz (dt=%g yr)' % sim.dt)
+    print('wrote snapshot_radial.npz (%d simulated epochs)' % sim.Nt)
 
     sim = run_vertical(**cases.SNAPSHOT_VERTICAL)
     np.savez_compressed(data_path('snapshot_vertical.npz'), ts=sim.ts, rhos=sim.rhos,
@@ -64,4 +64,4 @@ if __name__ == '__main__':
         print('building %d accuracy references in parallel (a few minutes)...' % len(cases.ACCURACY_CASES))
         with Pool(len(cases.ACCURACY_CASES)) as pool:
             for name, dt in pool.imap_unordered(make_reference, cases.ACCURACY_CASES):
-                print('wrote reference_%s.npz (dt=%g yr)' % (name, dt))
+                print('wrote reference_%s.npz (%d epochs, dt <= %g yr)' % (name, dt, cases.REFERENCE_DT))
