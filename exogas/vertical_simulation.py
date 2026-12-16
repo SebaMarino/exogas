@@ -285,7 +285,7 @@ class vertical_simulation:
 
         return 2./3. * self.rbelt * np.sqrt(2.*np.pi)*(self.sig_belt/np.sqrt(2.)) / self.nur_au2_yr  # yr derived from steady-state condition from Metzger+2012. Factor 1/sqrt(2) comes from the fact that release rate is prop to sigma**2
     
-    def Viscous_eovlution(self, rho_temp, t):
+    def Viscous_evolution(self, rho_temp, t):
 
         return rho_temp/self.viscous_tau()
 
