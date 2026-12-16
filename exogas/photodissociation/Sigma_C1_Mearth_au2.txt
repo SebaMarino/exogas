@@ -1,3 +1,7 @@
+# CI surface density grid (Mearth/au^2) of the CO photodissociation tables tau_CO_yr_mixed.txt and tau_CO_yr_layered.txt.
+# 50 values, log-spaced, from CI column densities N = 1e5 to 1e25 cm-2 converted with
+# the mass of a carbon atom (12 m_p).
+# Made by compute_tau_CO_matrix.py (see README.md).
 7.613602523695728910e-20
 1.948738052378532707e-19
 4.987888433851016624e-19
