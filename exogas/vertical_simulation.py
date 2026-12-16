@@ -9,6 +9,11 @@ from tqdm import tqdm
 from exogas.constants import *
 from exogas.functions_misc import *
 
+try: # numpy>=2.0 (np.trapz is deprecated there and will be removed)
+    from numpy import trapezoid
+except ImportError: # older numpy
+    from numpy import trapz as trapezoid
+
 
 class vertical_simulation:
 
@@ -294,8 +299,8 @@ class vertical_simulation:
 
         if self.Ntheta>1:
             # integrate over 4pi assuming density is constant with z
-            R_top    = np.trapz(np.sin(self.thetas)*self.shielding_CO(self.NCOs_top[:,None]/np.cos(self.thetas), self.NCIs_top[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
-            R_bottom = np.trapz(np.sin(self.thetas)*self.shielding_CO(self.NCOs_bottom[:,None]/np.cos(self.thetas), self.NCIs_bottom[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
+            R_top    = trapezoid(np.sin(self.thetas)*self.shielding_CO(self.NCOs_top[:,None]/np.cos(self.thetas), self.NCIs_top[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
+            R_bottom = trapezoid(np.sin(self.thetas)*self.shielding_CO(self.NCOs_bottom[:,None]/np.cos(self.thetas), self.NCIs_bottom[:,None]/np.cos(self.thetas)), self.thetas , axis=1)
             return (R_top+R_bottom)*rho_temp[0,:]/260.
         else:
 
@@ -336,8 +341,8 @@ class vertical_simulation:
         t_ion=1.0040e2 # yr # calculated a priori (consistent with Rollins+2012)
 
         if self.Ntheta>1.:
-            R_top= np.trapz(np.sin(self.thetas)* np.exp(- self.NCIs_top[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
-            R_bottom=np.trapz(np.sin(self.thetas)* np.exp(- self.NCIs_bottom[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
+            R_top= trapezoid(np.sin(self.thetas)* np.exp(- self.NCIs_top[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
+            R_bottom=trapezoid(np.sin(self.thetas)* np.exp(- self.NCIs_bottom[:,None]*sigma_c1/np.cos(self.thetas)), self.thetas , axis=1)
         else:
             R_top    = np.exp(-self.NCIs_top*sigma_c1)
             R_bottom = np.exp(-self.NCIs_bottom*sigma_c1)
@@ -385,8 +390,8 @@ class vertical_simulation:
     
     def update_column_densities(self, rho_temp):
 
-        NCO_tot=2*np.trapz(rho_temp[0,:], self.zs)*Mearth/au_cm**2./(28.*mp)
-        NCI_tot=2*np.trapz(rho_temp[1,:], self.zs)*Mearth/au_cm**2./(12.*mp)
+        NCO_tot=2*trapezoid(rho_temp[0,:], self.zs)*Mearth/au_cm**2./(28.*mp)
+        NCI_tot=2*trapezoid(rho_temp[1,:], self.zs)*Mearth/au_cm**2./(12.*mp)
         # self.NCOs_top=np.cumsum(rho_temp[0,::-1])[::-1]*self.dz*Mearth/au_cm**2./(28.*mp)
         # self.NCIs_top=np.cumsum(rho_temp[1,::-1])[::-1]*self.dz*Mearth/au_cm**2./(12.*mp)
         # self.NCOs_bottom=NCO_tot-self.NCOs_top

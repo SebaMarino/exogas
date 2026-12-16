@@ -41,7 +41,7 @@ class radial_simulation:
     mu0: float
         initial mean molecular weight.
     mus: 1d numpy array
-        mean molecular weights as a function of radius.
+        mean molecular weights as a function of radius, updated every timestep from the gas composition. The viscosity does not use it: nus stays fixed at its initial value (computed with mu0).
     Sigma_floor: float
         floor value of the surface density in Mearth/au**2 at the start of the simulation at rc.
     rc: float
@@ -49,7 +49,11 @@ class radial_simulation:
     ts_out: numpy array 
         epochs that we want to obtain.
     dt0: float
-        maximum timestep in yr.
+        maximum timestep in yr (default 300).
+    dt_frac: float
+        timestep as a fraction of the viscous timescale across the innermost radial cell (0.02).
+    dt_vis: float
+        dt_frac times the viscous timescale across the innermost radial cell, in yr.
     Tb: float
         temperature at the belt center in K.
     cs_b: float
@@ -110,6 +114,9 @@ class radial_simulation:
     Sigma_next(Sigma_prev, MdotCO, fir)
         evolves the surface density by one timestep and returns the evolved surface density array (2xNr)
 
+    CO_exact_step(Sigma_CO_start, Sdot_in, tphCO)
+        returns Sigma_CO after one timestep of CO input and photodissociation (solved exactly for a fixed tphCO) and the Sigma_CO destroyed
+
     Sigma_dot_vis(Sigmas)
         returns dSigma/dt and the radial velocity of the gas due to viscous evolution.
 
@@ -162,7 +169,7 @@ class radial_simulation:
         tf: float, optional
              simulation final time in yr.
         dt0: float, optional
-             maximum timestep in yr.
+             maximum timestep in yr (default 300). The timestep is the smaller of dt0 and 0.02 times the viscous timescale across the innermost radial cell (the stability limit of the viscous evolution and diffusion). Larger dt0 values speed up the simulation but reduce the accuracy of the carbon evolution, especially at low alpha.
         verbose: boolean, optional
              whether to print or not some values.
         diffusion: boolean, optional
@@ -216,7 +223,7 @@ class radial_simulation:
 
         ##  simulation parameters
         default_tf=1.0e7 # yr
-        default_dt0=60. # yr (maximum dt)
+        default_dt0=300. # yr (maximum dt; the actual dt can be smaller, set by the viscous timescale of the innermost cell)
         default_Ntout=11
         default_ts_out=np.linspace(0., default_tf, default_Ntout)
 
@@ -240,21 +247,20 @@ class radial_simulation:
         
         #### belt
         self.rbelt=rbelt if rbelt is not None else default_rbelt
-        self.width=width if width is not None else self.rbelt*0.5 # width can be a scalar or array with inner and outer widths
+        width=width if width is not None else self.rbelt*0.5 # width can be a scalar or array with inner and outer widths
+        if np.ndim(width)==0: # symmetric radial profile (any scalar: float, int or numpy number)
+            self.width=float(width)
+        else: # asymmetric radial profile
+            self.width=np.asarray(width, dtype=float)
+            if self.width.shape!=(2,):
+                raise ValueError('width must be a scalar or have two elements (inner and outer width)')
         self.sig_belt=self.width/(2.0*np.sqrt(2.*np.log(2.))) # sig_belt can be a scalar or array with inner and outer sigmas
         self.fir=fir if fir is not None else default_fir
 
-        if   isinstance(self.width, float): # symmetric radial prile
-            self.widthc=self.width
-            if self.resolution>self.width/self.rbelt/5.:
-                print('Changing resolution to resolve belt width with 5 bins')
-                self.resolution=self.width/self.rbelt/5.
-        else:
-            self.widthc=np.mean(self.width)
-
-            if self.resolution>np.mean(self.width)/self.rbelt/5.:
-                print('Changing resolution to resolve belt width with 5 bins')
-                self.resolution=self.width/self.rbelt/5.
+        self.widthc=np.mean(self.width) # characteristic width (the width itself if symmetric)
+        if self.resolution>self.widthc/self.rbelt/5.:
+            print('Changing resolution to resolve belt width with 5 bins')
+            self.resolution=self.widthc/self.rbelt/5.
             
         try: 
             if tcoll>0.:
@@ -281,6 +287,7 @@ class radial_simulation:
         self.Nt2=self.ts_out.shape[0]
         self.tf=self.ts_out[-1]
         self.dt0=dt0 if dt0 is not None else default_dt0
+        self.dt_frac=0.02 # timestep as a fraction of the viscous timescale across the innermost cell
         
         ################################
         #### calculate basic properties of the simulation
@@ -326,24 +333,29 @@ class radial_simulation:
         self.nus_au2_yr=self.nus*year_s/(au_m**2.0)
 
         
-        if self.photodissociation and self.viscous:
-            self.dt=min(0.02*self.grid.hs[0]**2./self.nus_au2_yr[0], self.dt0) # yr
-        elif self.viscous:
-            self.dt=0.02*self.grid.hs[0]**2./self.nus_au2_yr[0]
-        else:
+        #### timestep: a fraction of the viscous timescale across the innermost (shortest) cell, which keeps
+        #### the explicit viscous evolution and diffusion stable, capped at dt0. Photodissociation is integrated
+        #### exactly, so it sets no stability limit, but the build-up of carbon and its shielding of CO need
+        #### dt0 <~ 300 yr to be accurate (dt_vis grows as 1/alpha and reaches ~1e5 yr at alpha=1e-4).
+        self.dt_vis=self.dt_frac*self.grid.hs[0]**2./self.nus_au2_yr[0] # yr
+        if self.viscous or self.diffusion:
+            self.dt=min(self.dt_vis, self.dt0)
+        else: # no transport, so no stability limit
             self.dt=self.dt0
-            
+
 
         if self.ts_out[0]==0.:
             i_epoch=1
         else: i_epoch=0
-        if ts_out[i_epoch]<=self.dt:
+        if self.ts_out[i_epoch]<=self.dt:
             #sys.exit('1st output epoch >0 and shorter than simulation timestep = %1.1e yr'%(self.dt))
             print('1st or 2nd output epoch is shorter than default simulation timestep of %1.1e yr'%(self.dt))
-            print('lowering the timestep to %1.1e yr'%ts_out[i_epoch])
-            self.dt=ts_out[i_epoch]
+            print('lowering the timestep to %1.1e yr'%self.ts_out[i_epoch])
+            self.dt=self.ts_out[i_epoch]
 
-        self.Nt=int(self.tf/self.dt)+1
+        # shrink dt slightly so that it divides tf exactly and ts_sim matches the simulated time
+        self.Nt=int(np.ceil(self.tf/self.dt*(1.-1.0e-12)))+1
+        self.dt=self.tf/(self.Nt-1)
         self.ts_sim=np.linspace(0.0, self.tf, self.Nt)
         
         #### CO input rate
@@ -437,10 +449,17 @@ class radial_simulation:
         ############# Outer boundary condition (power law or constant mass)
         ###########################################
 
-        if np.all(Snext[:,-3])>0.0: # minimum between power law and constant Mdot
-            Snext[:,-1]=np.minimum(Snext[:,-2]*(self.nus_au2_yr[-2]/self.nus_au2_yr[-1]), Snext[:,-2]*(self.grid.rs[-1]/self.grid.rs[-2])**(np.log(Snext[:,-2]/Snext[:,-3])/np.log(self.grid.rs[-2]/self.grid.rs[-3])))
-        else: 
-            Snext[:,-1]=Snext[:,-2]*(self.nus_au2_yr[-2]/self.nus_au2_yr[-1])
+        Sigma_out_Mdot=Snext[:,-2]*(self.nus_au2_yr[-2]/self.nus_au2_yr[-1]) # constant Mdot
+        if np.all(Snext[:,-3]>0.0): # minimum between power law and constant Mdot
+            # the power law is only defined where the second-to-last cell has gas; where it is empty
+            # both options give 0, so constant Mdot is used there (avoids log(0))
+            has_gas=Snext[:,-2]>0.0
+            p=np.zeros(Snext.shape[0])
+            p[has_gas]=np.log(Snext[has_gas,-2]/Snext[has_gas,-3])/np.log(self.grid.rs[-2]/self.grid.rs[-3])
+            Sigma_out_pl=Snext[:,-2]*(self.grid.rs[-1]/self.grid.rs[-2])**p
+            Snext[:,-1]=np.where(has_gas, np.minimum(Sigma_out_Mdot, Sigma_out_pl), Sigma_out_Mdot)
+        else:
+            Snext[:,-1]=Sigma_out_Mdot
 
         ###########################################
         ################ diffusion evolution (this has to come after photodissociation and input rate, otherwise we get weird strong wiggles that diverge resulting in nans)
@@ -449,25 +468,34 @@ class radial_simulation:
             Snext=Snext+self.dt*self.Diffusion(Snext)
 
         ###########################################
-        ############### CO mas input rate
+        ############### CO mass input rate
         ###########################################
-        Snext[0,:]=Snext[0,:]+self.dt*self.Sig_dot_p_Gauss(MdotCO)
-        Snext[1,:]=Snext[1,:]*1.
-            
+        Sdot_in=self.Sig_dot_p_Gauss(MdotCO)
+
         ###########################################
-        ############## photodissociation
+        ############## CO input + photodissociation
         ###########################################
         if self.photodissociation:
-            
-            # if self.mixed:
-            #     tphCO=tau_CO_photon_counting(Sigma_prev[0,:], Sigma_prev[1,:], self.log10tau_interp, fion=self.fion)
-            # else:
-            #     tphCO=tau_CO_carbon_layer(Sigma_prev[0,:], Sigma_prev[1,:], self.log10tau_interp, fion=self.fion)
-            tphCO=tau_CO_matrix(Snext[0,:], Snext[1,:], self.log10tau_interp, fion=self.fion)
-            Sdot_ph=Snext[0,:]/tphCO
-            Snext[0,:]=Snext[0,:]-self.dt*Sdot_ph
-            Snext[1,:]=Snext[1,:]+self.dt*Sdot_ph*muc1co
-            #Snext2[0,Snext2[0,:]<0.0]=0.0
+            # Solve dSigma_CO/dt = Sdot_in - Sigma_CO/tau exactly over dt, with tau at the mid-step state.
+            # (An explicit update underestimates unshielded CO by a factor (1-dt/tau) and
+            # creates mass when dt>tau.)
+            Sigma_CO_start=Snext[0,:].copy()
+            Sigma_C_start=Snext[1,:].copy()
+
+            # predictor: tau including this step's input (as in the previous scheme)
+            tphCO=tau_CO_matrix(Sigma_CO_start+self.dt*Sdot_in, Sigma_C_start, self.log10tau_interp, fion=self.fion)
+            Sigma_CO_end, Sigma_CO_destroyed = self.CO_exact_step(Sigma_CO_start, Sdot_in, tphCO)
+
+            # corrector: tau at the mid-step state
+            Sigma_CO_mid=0.5*(Sigma_CO_start+Sigma_CO_end)
+            Sigma_C_mid=Sigma_C_start+0.5*Sigma_CO_destroyed*muc1co
+            tphCO=tau_CO_matrix(Sigma_CO_mid, Sigma_C_mid, self.log10tau_interp, fion=self.fion)
+            Sigma_CO_end, Sigma_CO_destroyed = self.CO_exact_step(Sigma_CO_start, Sdot_in, tphCO)
+
+            Snext[0,:]=Sigma_CO_end
+            Snext[1,:]=Sigma_C_start+Sigma_CO_destroyed*muc1co
+        else:
+            Snext[0,:]=Snext[0,:]+self.dt*Sdot_in
 
 
         ###########################################
@@ -484,6 +512,15 @@ class radial_simulation:
         Snext[Snext[:,:]<0.0]=0.0
         
         return Snext
+
+
+    def CO_exact_step(self, Sigma_CO_start, Sdot_in, tphCO):
+        """Exact solution of dSigma_CO/dt = Sdot_in - Sigma_CO/tphCO over self.dt (tphCO fixed).
+        Returns Sigma_CO at the end of the step and the Sigma_CO destroyed during it."""
+        f=-np.expm1(-self.dt/tphCO)   # 1 - exp(-dt/tau), accurate when dt/tau is tiny
+        Sigma_CO_end=Sigma_CO_start*(1.-f)+Sdot_in*tphCO*f
+        Sigma_CO_destroyed=Sigma_CO_start+self.dt*Sdot_in-Sigma_CO_end
+        return Sigma_CO_end, Sigma_CO_destroyed
 
 
     def Sigma_dot_vis(self, Sigmas):
@@ -536,11 +573,11 @@ class radial_simulation:
 
         # make Sdot proportional to Sigma_dust**2
         
-        if   isinstance(self.width, float): # symmetric radial prile
-            
+        if np.ndim(self.width)==0: # symmetric radial profile
+
             mask_belt=((self.grid.rs<self.rbelt+self.width) & (self.grid.rs>self.rbelt-self.width))
             Sdot_comets[mask_belt]=np.exp( -0.5* 2* (self.grid.rs[mask_belt]-self.rbelt)**2.0 / (self.sig_belt**2.) ) # factor 2 inside exponential is to make Mdot prop to Sigma**2
-        elif len(self.width)==2:
+        else: # asymmetric: [inner, outer] widths (checked in __init__)
             mask_belt=((self.grid.rs<self.rbelt+self.width[1]) & (self.grid.rs>self.rbelt-self.width[0]))
             mask_out=mask_belt & (self.grid.rs>self.rbelt)
             Sdot_comets[mask_belt]=np.exp( -0.5* 2* (self.grid.rs[mask_belt]-self.rbelt)**2.0 / (self.sig_belt[0]**2.) ) # factor 2 inside exponential is to make Mdot prop to Sigma**2
@@ -568,6 +605,8 @@ class radial_simulation:
         Sigma_temp=self.Sigma0*1.0
 
         for i in tqdm(range(1,self.Nt)):
+            # mus follows the gas composition, but the viscosity (self.nus) deliberately stays fixed at its
+            # initial value (set with mu0 in __init__). mus is kept up to date for possible future use.
             mask_m=np.sum(Sigma_temp, axis=0)>0.0
             self.mus[mask_m]=(Sigma_temp[0,mask_m]+Sigma_temp[1,mask_m]*(1.+16./12.))/(Sigma_temp[0,mask_m]/28.+Sigma_temp[1,mask_m]/6.) # Sigma+Oxigen/(N)
     
@@ -583,7 +622,13 @@ class radial_simulation:
 
     def R_c_capture(self, fir):
 
-        return self.Omegas * self.grid.rs * fir / (self.sig_belt *np.sqrt(np.pi*2.)) * np.exp(-0.5 * (self.grid.rs-self.rbelt)**2./ (self.sig_belt**2.)) # 1/yr
+        if np.ndim(self.sig_belt)==0: # symmetric belt
+            sig_r=self.sig_belt
+            sig_norm=self.sig_belt
+        else: # asymmetric belt: inner sigma inside rbelt, outer sigma outside (as in Sig_dot_p_Gauss)
+            sig_r=np.where(self.grid.rs>self.rbelt, self.sig_belt[1], self.sig_belt[0])
+            sig_norm=np.mean(self.sig_belt) # normalisation of a two-sided Gaussian: same integral as a symmetric one
+        return self.Omegas * self.grid.rs * fir / (sig_norm *np.sqrt(np.pi*2.)) * np.exp(-0.5 * (self.grid.rs-self.rbelt)**2./ (sig_r**2.)) # 1/yr
 
     def plot_panels(self, ts_plot=None, cmap='magma', rmax_mtot=None):
 
