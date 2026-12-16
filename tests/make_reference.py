@@ -2,7 +2,8 @@
 
     python tests/make_reference.py               # everything
     python tests/make_reference.py --snapshots   # only the regression snapshots (seconds)
-    python tests/make_reference.py --references  # only the fine-dt accuracy references (minutes)
+    python tests/make_reference.py --references  # only the accuracy references, radial and vertical (minutes)
+    python tests/make_reference.py --vertical-references  # only the vertical accuracy references
 
 Regenerate the snapshots only when you change the results on purpose (new
 physics or numerics), after checking that the accuracy tests still pass.
@@ -39,6 +40,13 @@ def make_reference(name):
     return name, sim.Nt
 
 
+def make_vertical_reference(name):
+    sim = run_vertical(**cases.vertical_accuracy_kwargs(name, dt_tol=cases.VERTICAL_REFERENCE_DT_TOL))
+    np.savez_compressed(data_path('reference_vertical_%s.npz' % name), ts=sim.ts, rhos=sim.rhos,
+                        zs=sim.zs, dz=sim.dz, commit=git_commit())
+    return name, sim.Nt
+
+
 def make_snapshots():
     sim = run_radial(**cases.SNAPSHOT_RADIAL)
     np.savez_compressed(data_path('snapshot_radial.npz'), ts=sim.ts, Sigma_g=sim.Sigma_g,
@@ -48,15 +56,16 @@ def make_snapshots():
     sim = run_vertical(**cases.SNAPSHOT_VERTICAL)
     np.savez_compressed(data_path('snapshot_vertical.npz'), ts=sim.ts, rhos=sim.rhos,
                         zs=sim.zs, commit=git_commit())
-    print('wrote snapshot_vertical.npz (dt=%g yr)' % sim.dt)
+    print('wrote snapshot_vertical.npz (%d simulated epochs)' % sim.Nt)
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--snapshots', action='store_true')
     p.add_argument('--references', action='store_true')
+    p.add_argument('--vertical-references', action='store_true')
     a = p.parse_args()
-    both = not (a.snapshots or a.references)
+    both = not (a.snapshots or a.references or a.vertical_references)
     os.makedirs(data_path(''), exist_ok=True)
     if a.snapshots or both:
         make_snapshots()
@@ -65,3 +74,8 @@ if __name__ == '__main__':
         with Pool(len(cases.ACCURACY_CASES)) as pool:
             for name, dt in pool.imap_unordered(make_reference, cases.ACCURACY_CASES):
                 print('wrote reference_%s.npz (%d epochs, dt <= %g yr)' % (name, dt, cases.REFERENCE_DT))
+    if a.references or a.vertical_references or both:
+        print('building %d vertical accuracy references in parallel...' % len(cases.VERTICAL_ACCURACY_CASES))
+        with Pool(len(cases.VERTICAL_ACCURACY_CASES)) as pool:
+            for name, n in pool.imap_unordered(make_vertical_reference, cases.VERTICAL_ACCURACY_CASES):
+                print('wrote reference_vertical_%s.npz (%d steps, dt_tol=%g)' % (name, n, cases.VERTICAL_REFERENCE_DT_TOL))

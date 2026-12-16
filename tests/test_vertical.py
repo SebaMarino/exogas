@@ -36,11 +36,24 @@ def test_mass_budget_without_viscous_loss(zmax_to_H):
     np.testing.assert_allclose(total[1:], released[1:], rtol=1e-9)
 
 
-def test_time_grid_matches_timestep():
-    """ts_sim must advance by exactly dt, also when dt does not divide tf."""
-    sim = quiet(exogas.vertical_simulation, **dict(VBASE, MdotCO=1e-7, dt0=30., ts_out=np.linspace(0., 1.0e5, 5)))
-    np.testing.assert_allclose(np.diff(sim.ts_sim), sim.dt, rtol=1e-12)
-    assert sim.ts_sim[-1] == pytest.approx(sim.tf, rel=1e-12)
+def test_outputs_land_on_ts_out():
+    """Adaptive steps end exactly on every output epoch, also uneven ones."""
+    ts_out = np.array([0., 1.0, 7.5, 1.0e3, 3.3e4, 1.0e5])
+    sim = run_vertical(**dict(VBASE, MdotCO=1e-7, ts_out=ts_out))
+    np.testing.assert_array_equal(sim.ts, ts_out)
+    assert np.all(np.diff(sim.ts_sim) > 0)
+    assert np.all(np.isin(ts_out, sim.ts_sim))
+
+
+def test_mass_budget_time_varying_input():
+    """With tcoll>0 the input decays as (1+t/tcoll)^-2; the gas in the column must match its integral."""
+    tcoll, tf = 1.0e4, 1.0e5
+    sim = run_vertical(**dict(VBASE, MdotCO=1e-6, tcoll=tcoll, viscous=False, ts_out=np.linspace(0., tf, 6)))
+    S = columns(sim, sim.rhos)
+    total = S[0] + (S[1] + S[2]) * 28. / 12.
+    Mdot0 = 1e-6 * (1. + tf / tcoll) ** 2
+    released = Mdot0 * tcoll * (1. - 1. / (1. + sim.ts / tcoll)) * columns(sim, sim.geometry_belt[:, None])[0]
+    np.testing.assert_allclose(total[1:], released[1:], rtol=1e-3)
 
 
 def test_plot_panels_default():

@@ -9,8 +9,8 @@ pytest -m "not slow"        # skip the 10 Myr accuracy runs, ~2 s
 | File | What it checks | Fails when |
 |---|---|---|
 | `test_physics.py` | CO input normalisation, mass budget (CO + C/μ = Ṁt), unshielded CO equilibrium M_CO = Ṁτ(1−e^(−t/τ)), finite and non-negative output | conservation or an analytic limit breaks |
-| `test_vertical.py` | vertical runs: mass budget with diffusion and ionisation (including gas at the top boundary), unshielded CO equilibrium, time grid, `plot_panels` | conservation, an analytic limit or plotting breaks |
-| `test_accuracy.py` (`slow`) | five 10 Myr radial runs (alpha from 1e-2 to 1e-4) at default numerics against fine-timestep (dt ≤ 6 yr) references: total CO and C mass within 5%, Σ(r) within 10% where Σ > 10% of the peak, 3% where Σ > 50% | the answer changes beyond tolerance |
+| `test_vertical.py` | vertical runs: mass budget with diffusion and ionisation (including gas at the top boundary) and with a decaying input rate, unshielded CO equilibrium, outputs exactly at `ts_out`, `plot_panels` | conservation, an analytic limit or plotting breaks |
+| `test_accuracy.py` (`slow`) | five 10 Myr radial runs (alpha from 1e-2 to 1e-4) at default numerics against fine-timestep (dt ≤ 6 yr) references: total CO and C mass within 5%, Σ(r) within 10% where Σ > 10% of the peak, 3% where Σ > 50% ; five 1 Myr vertical runs (unshielded to shielded, fast mixing, low top boundary, decaying input) against references with a 100× tighter step tolerance: CO, CI and CII columns within 3%, ρ(z) within 6% where ρ > 10% of the peak | the answer changes beyond tolerance |
 | `test_regression.py` (`regression`) | short radial and vertical runs reproduce stored output to 1e-8 | **any** change in the results |
 
 Runtime and deprecation warnings raised inside exogas (e.g. `log(0)`, overflow, deprecated NumPy calls) are turned into errors (see `[tool:pytest]` in `setup.cfg`), so they fail the suite instead of scrolling past.

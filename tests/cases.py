@@ -36,6 +36,38 @@ def accuracy_kwargs(name, **overrides):
 
 
 # ---------------------------------------------------------------------------
+# Vertical accuracy cases: 1 Myr vertical runs at default numerics compared
+# against references made with a tight adaptive-step tolerance
+# (VERTICAL_REFERENCE_DT_TOL, ~100x more steps).
+# ---------------------------------------------------------------------------
+VERTICAL_TS_OUT = np.concatenate([[0.], np.logspace(3., 6., 13)])  # yr
+VERTICAL_REFERENCE_DT_TOL = 1.0e-4
+
+VERTICAL_BASE = dict(Mstar=1.5, Lstar=10., rbelt=100., width=50., alphar=1e-5,
+                     Nz=25, zmax_to_H=5., Ntheta=10, diffusion=True,
+                     photodissociation=True, ionization=True)
+
+VERTICAL_ACCURACY_CASES = {
+    # unshielded CO, carbon builds up slowly (largest column errors)
+    'Mdot1e-7_alphav1e-5': dict(MdotCO=1e-7, alphav=1e-5),
+    # strongly shielded
+    'Mdot1e-3_alphav1e-5': dict(MdotCO=1e-3, alphav=1e-5),
+    # fast vertical mixing
+    'Mdot1e-5_alphav1e-3': dict(MdotCO=1e-5, alphav=1e-3),
+    # low top boundary: dense carbon, recombination faster than a step (largest profile errors)
+    'Mdot1e-6_zmax1.5H': dict(MdotCO=1e-6, alphav=1e-5, zmax_to_H=1.5),
+    # decaying input rate
+    'Mdot1e-5_tcoll1e5': dict(MdotCO=1e-5, alphav=1e-4, tcoll=1e5),
+}
+
+
+def vertical_accuracy_kwargs(name, **overrides):
+    kw = dict(VERTICAL_BASE, ts_out=VERTICAL_TS_OUT, **VERTICAL_ACCURACY_CASES[name])
+    kw.update(overrides)
+    return kw
+
+
+# ---------------------------------------------------------------------------
 # Regression snapshots: short runs with default numerics whose output is
 # stored and must be reproduced (to round-off) by refactors and speed-ups.
 # ---------------------------------------------------------------------------
