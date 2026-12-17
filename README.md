@@ -10,6 +10,12 @@ Exogas is a python package to simulate the evolution of gas in a debris disc inc
 It has two different modules. One for modelling the radial evolution
 and another to model the vertical evolution at the belt centre.
 
+> **Work in preparation (branch `vertical-hydrogen`).** The multi-species vertical model
+> (`exogas/vertical_simulation_multispec.py`, with H₂O, OH, H₂, H and O), the new shielding tables
+> (`exogas/photodissociation/line_shielding.npz`) and their example notebook
+> (`docs/examples/Example_vertical_multispec.ipynb`) are under development and testing. They should
+> not be used before their publication (Marino et al. in prep).
+
 ## Installation
 
 you can simply use pip, e.g. pip install exogas
