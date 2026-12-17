@@ -150,3 +150,35 @@ def test_reformation_exact_step(ratio_O_C):
     np.testing.assert_allclose(CI / CII, 4., rtol=1e-12)
     np.testing.assert_allclose(dCO / 28, (rho_CI + rho_CII - CI - CII) / 12, rtol=1e-12)
     np.testing.assert_allclose((rho_O - O) / 16, dCO / 28, rtol=1e-9)
+
+
+@pytest.mark.parametrize('species, xH2O, reform', [(None, None, False), (['H2O', 'H2'], 3., True)])
+def test_element_budget_with_carbon_capture(species, xH2O, reform):
+    """Carbon captured by grains plus carbon in the gas equals the carbon released; O and H stay in the
+    gas. With reformation too, capture leaves more O than C."""
+    MdotCO = 1e-6
+    sim = run_multispec(**dict(VBASE, species=species, xH2O=xH2O, MH2=1e-3, MdotCO=MdotCO, viscous=False,
+                               alphav=1e-3, carbon_capture=True, co_reformation=reform, k_reform=1e-14,
+                               fir=1e-2, ts_out=np.linspace(0., 1.0e5, 5)))
+    C, O, H = atoms(sim)
+    released_CO = MdotCO * columns(sim, sim.geometry_belt[:, None])[0] * sim.ts / MASS['CO']
+    captured = columns(sim, sim.rhos_captured) / MASS['CI']
+    assert captured[-1] > 0.1 * C[-1]  # capture matters in this test
+    np.testing.assert_allclose(C[1:] + captured[1:], released_CO[1:], rtol=1e-9)
+    np.testing.assert_allclose(O[1:], (1. + (xH2O or 0.)) * released_CO[1:], rtol=1e-9)
+    assert np.all(sim.rhos >= 0.)
+
+
+def test_carbon_capture_step():
+    """Capture removes CI and CII as exp(-pcapture R dt), and nothing when pcapture=0."""
+    for p in (1., 0.3, 0.):
+        sim = quiet(exogas.vertical_simulation_multispec, **dict(VBASE, carbon_capture=True, pcapture=p,
+                    viscous=False, diffusion=False, photodissociation=False, ionization=False))
+        sim.dt = 3.0e4
+        rho = np.zeros((sim.Nspec, sim.Nz))
+        rho[sim.ispec['CI']], rho[sim.ispec['CII']] = 1.0, 0.5
+        new = sim.Rho_next(rho, 0., fir=1e-3)
+        decay = np.exp(-p * sim.R_c_capture(1e-3) * sim.dt)
+        np.testing.assert_allclose(new[sim.ispec['CI']], decay, rtol=1e-12)
+        np.testing.assert_allclose(new[sim.ispec['CII']], 0.5 * decay, rtol=1e-12)
+        np.testing.assert_allclose(sim.drho_captured, 1.5 * (1. - decay), rtol=1e-12)

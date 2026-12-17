@@ -9,6 +9,7 @@ species given by the user, to which their daughter species are added automatical
     H2O -> OH + H        photodissociation (unshielded for now); released with the CO
     OH  -> O + H         photodissociation (unshielded for now)
     C + O -> CO          gas-phase reformation (optional, co_reformation=True, free rate constant k_reform)
+    C -> grains          capture of CI and CII by dust grains (optional, carbon_capture=True)
 
 so species=['CO'] (the default) tracks CO, CI, CII and O, and species=['CO', 'H2O', 'H2'] tracks CO,
 CI, CII, O, H2, H, H2O and OH. CO is always included.
@@ -123,7 +124,7 @@ class vertical_simulation_multispec:
                  width=None, MdotCO=None, xH2O=None, MH2=None, alphar=None, alphav=None, mu0=None,
                  ts_out=None, dt0=None, dt_tol=None, verbose=True, viscous=True, diffusion=True,
                  photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None,
-                 Ntheta=None, fir=None, fco=None, tcoll=None):
+                 carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None):
         """
         species: list of str, optional
             species to evolve besides CO (always included), e.g. ['H2O', 'H2']; their daughter species
@@ -139,6 +140,12 @@ class vertical_simulation_multispec:
             when CO is the only source of O).
         k_reform: float
             rate constant of CO reformation (cm3/s), a free parameter. Default 1e-17, as in vertical_simulation.
+        carbon_capture: bool
+            removal of CI and CII by collisions with dust grains, at the rate of vertical_simulation (set by
+            the fractional luminosity fir, uniform in height). The captured carbon is recorded in
+            rhos_captured (Mearth/au3, cumulative, at the output epochs).
+        pcapture: float
+            probability that a collision with a grain captures the carbon atom (0 to 1). Default 1.
         The other parameters are those of vertical_simulation.
         """
         ### default parameters
@@ -210,6 +217,8 @@ class vertical_simulation_multispec:
         self.cr_ion = cr_ion
         self.co_reformation = co_reformation
         self.k_reform = k_reform if (k_reform is not None and k_reform >= 0.) else 1.0e-17  # cm3/s
+        self.carbon_capture = carbon_capture
+        self.pcapture = pcapture if (pcapture is not None and 0. <= pcapture <= 1.) else 1.
 
         #### gas temperature, scale height and viscosities (mean molecular weight mu0 fixed)
         self.Tb = 278.3 * (self.Lstar ** 0.25) * self.rbelt ** (-0.5) if T is None else T  # K
@@ -300,6 +309,10 @@ class vertical_simulation_multispec:
             print('T = %1.1f K' % self.Tb)
             if self.co_reformation:
                 print('CO reformation on, k_reform = %1.1e cm3/s' % self.k_reform)
+            if self.carbon_capture:
+                Rcap = self.pcapture * self.R_c_capture(self.fir_t(0.))
+                print('carbon capture on, pcapture = %1.2f, capture timescale at t=0 = %1.1e yr'
+                      % (self.pcapture, 1. / Rcap if Rcap > 0. else np.inf))
 
     ##############################################
     ################ METHODS #####################
@@ -455,10 +468,16 @@ class vertical_simulation_multispec:
         rho_O_new = np.maximum(rho_O - dn * MASS['O'] / to_n, 0.)
         return rho_CI * keep, rho_CII * keep, rho_O_new, dCO
 
-    def Rho_next(self, rho_temp, MdotCO):
+    def R_c_capture(self, fir):
+        """Collision rate (1/yr) of a carbon atom with dust grains at the belt's centre, n_d sigma_d v_th,C,
+        with n_d sigma_d from fir (see vertical_simulation.R_c_capture)."""
+        v_th_C = np.sqrt(8. * kb * self.Tb / (np.pi * MASS['CI'] * mp))  # m/s
+        return v_th_C * year_s / au_m * fir * self.rbelt / (np.pi * self.sig_belt * self.H)  # 1/yr
+
+    def Rho_next(self, rho_temp, MdotCO, fir=None):
         """Advance all densities by self.dt (operator split: viscous loss, diffusion, then input and
         photodissociation with rates at the mid-step state, then ionisation and recombination, then CO
-        reformation)."""
+        reformation, then carbon capture by grains)."""
         rho = rho_temp * np.exp(-self.dt / self.viscous_tau()) if self.viscous else rho_temp * 1.
         if self.diffusion:
             rho = rho + self.dt * self.Diffusion(rho)
@@ -487,6 +506,15 @@ class vertical_simulation_multispec:
             iCI, iCII, iO, iCO = (self.ispec[s] for s in ('CI', 'CII', 'O', 'CO'))
             rho[iCI], rho[iCII], rho[iO], dCO = self.reformation_exact_step(rho[iCI], rho[iCII], rho[iO])
             rho[iCO] = rho[iCO] + dCO
+
+        self.drho_captured = 0.
+        if self.carbon_capture:  # exact exponential decay at the capture rate
+            iCI, iCII = self.ispec['CI'], self.ispec['CII']
+            Rcap = self.pcapture * self.R_c_capture(self.fir_t(0.) if fir is None else fir)
+            lost = -np.expm1(-Rcap * self.dt)
+            self.drho_captured = (rho[iCI] + rho[iCII]) * lost
+            rho[iCI] = rho[iCI] * (1. - lost)
+            rho[iCII] = rho[iCII] * (1. - lost)
         return np.maximum(rho, 0.)
 
     def max_rel_change(self, rho_old, rho_new):
@@ -505,6 +533,8 @@ class vertical_simulation_multispec:
         grow_max, shrink_min = 1.5, 0.2
         self.ts = np.zeros(self.Nt2)
         self.rhos = np.zeros((self.Nspec, self.Nz, self.Nt2))
+        self.rhos_captured = np.zeros((self.Nz, self.Nt2))  # carbon captured by grains so far
+        captured = np.zeros(self.Nz)
         rho_temp = self.rhos0 * 1.0
         t, j = 0., 0
         dt = min(self.dt_init, self.dt_max)
@@ -514,6 +544,7 @@ class vertical_simulation_multispec:
         while j < self.Nt2:
             if self.ts_out[j] <= t * (1. + 1.0e-12):
                 self.rhos[:, :, j] = rho_temp
+                self.rhos_captured[:, j] = captured
                 self.ts[j] = t
                 j += 1
                 continue
@@ -523,13 +554,14 @@ class vertical_simulation_multispec:
             if reaches_output:
                 dt_step = to_output
             self.dt = dt_step
-            rho_new = self.Rho_next(rho_temp, self.MdotCO_t(t + 0.5 * dt_step))
+            rho_new = self.Rho_next(rho_temp, self.MdotCO_t(t + 0.5 * dt_step), self.fir_t(t + 0.5 * dt_step))
             r = self.max_rel_change(rho_temp, rho_new)
             if r > 2. * self.dt_tol and dt_step > self.dt_min:
                 dt = dt_step * max(shrink_min, self.dt_tol / r)
                 self.n_rejected += 1
                 continue
             rho_temp = rho_new
+            captured = captured + self.drho_captured
             t_new = self.ts_out[j] if reaches_output else t + dt_step
             pbar.update(t_new - t)
             t = t_new
