@@ -12,6 +12,7 @@ au_m=1.496e11 # m
 G = 6.67408e-11 # mks
 kb = 1.38064852e-23 #mks
 year_s = 3.154e7 # seconds
+tau_CO_unshielded = 122.5 # yr, CO photodissociation timescale in the ISRF (photodissociation/photon_counting.ipynb; 130 yr until December 2026, from cross sections without the lines of J>=10)
 
 
 NCO_mean = 2.5e15 # cm-2, total vertical column density to reduce the average photodissocaition rate in a factor 0.368. Based on simulations.

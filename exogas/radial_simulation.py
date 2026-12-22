@@ -753,7 +753,7 @@ class radial_simulation:
         ax3.plot(self.ts/1.0e6, MCOs, color='C0', label='CO')
         ax3.plot(self.ts/1.0e6, MC1s*(1.0-self.fion), color='C1', label='CI')
 
-        MCO_st=self.MdotCO*130.0 # solution in quasy steady state if CO is unshielded. Note that self.dotCO is larger than self.ts because it does not skip any epochs. Its corresponding time array is self.ts_sim
+        MCO_st=self.MdotCO*tau_CO_unshielded # solution in quasy steady state if CO is unshielded. Note that self.dotCO is larger than self.ts because it does not skip any epochs. Its corresponding time array is self.ts_sim
         MC1_st=self.MdotCO*m_c1/m_co * (2.*self.rbelt / (3.*self.nus_au2_yr[0]*(1./self.grid.rs[0])))*(1.+2.*(rmax_mtot/self.rbelt)**0.5-1.0) # From integrating Metzeger equations
         ax3.plot(self.ts_sim/1.0e6, MCO_st, color='C0', ls='dashed')
         ax3.plot(self.ts_sim/1.0e6, MC1_st, color='C1', ls='dashed')

@@ -6,26 +6,33 @@ species given by the user, to which their daughter species are added automatical
     CO  -> CI + O        photodissociation (shielded by CO, H2, H, CI, H2O and OH)
     CI  -> CII + e       photoionisation (shielded likewise), and CII + e -> CI (radiative recombination)
     H2  -> 2 H           photodissociation (shielded likewise); primordial, given as an initial mass
-    H2O -> OH + H        photodissociation (unshielded for now); released with the CO
-    OH  -> O + H         photodissociation (unshielded for now)
+    H2O -> OH + H        photodissociation (shielded likewise); released with the CO
+    OH  -> O + H         photodissociation (shielded likewise)
     C + O -> CO          gas-phase reformation (optional, co_reformation=True, free rate constant k_reform)
     C -> grains          capture of CI and CII by dust grains (optional, carbon_capture=True)
+    13CO, C18O -> C + O  photodissociation of the rare isotopologues (optional; shielded likewise, and by
+                         themselves, each other and 12CO); released with the CO
 
 so species=['CO'] (the default) tracks CO, CI, CII and O, and species=['CO', 'H2O', 'H2'] tracks CO,
 CI, CII, O, H2, H, H2O and OH. CO is always included.
 
-The shielding of CO and H2 photodissociation and CI photoionisation comes from
-photodissociation/line_shielding.npz (see photodissociation/README.md): line absorbers (CO, H2, H)
-are tabulated together, and the continuum absorbers (CI, H2O, OH) are applied in 8 wavelength bins.
-Absorbers that are not tracked have zero column density. Electrons come only from CII: the
-interstellar radiation field has no photons below 91.2 nm, so it ionises neither H, H2 nor O, and the
-photoionisation of H2O and OH (~3.5% of their photodissociation) is neglected.
+'CO' is 12C16O. With species=['13CO', 'C18O'] (or one of them) the shielding of the CO isotopologues comes
+from photodissociation/isotopologue_shielding.npz, made with the same 12CO cross sections as
+fast_shielding.npz. The atoms that 13CO and C18O release are counted as CI and O, not followed as 13C and 18O, so isotope exchange
+(13C+ + 12CO <-> 12C+ + 13CO) and the reformation of the rare isotopologues are not included.
+
+The shielding of CO, H2, H2O and OH photodissociation and CI photoionisation comes from
+photodissociation/fast_shielding.npz (see photodissociation/README.md). With only CO and CI absorbing
+(the default species) it is an exact table against their two column densities; with more absorbers it
+is a sum over 'effective wavelengths' fitted to exact integrals. Both are averaged exactly over the
+directions of an isotropic radiation field, unless Ntheta is given. Absorbers that are not tracked have
+zero column density. Electrons come only from CII: the interstellar radiation field has no photons below
+91.2 nm, so it ionises neither H, H2 nor O, and the photoionisation of H2O and OH (~3.5% of their photodissociation) is neglected.
 
 All species share the vertical diffusion (mixing towards a uniform composition) and the radial
 viscous loss, as in vertical_simulation.
 """
 import os
-import itertools
 import numpy as np
 import matplotlib.pyplot as plt
 from tqdm import tqdm
@@ -33,23 +40,25 @@ from tqdm import tqdm
 from exogas.constants import *
 from exogas.functions_misc import *
 
-try:  # numpy>=2.0
-    from numpy import trapezoid
-except ImportError:
-    from numpy import trapz as trapezoid
 
 # molecular masses (in units of the proton mass)
-MASS = {'CO': 28., 'CI': 12., 'CII': 12., 'O': 16., 'H2': 2., 'H': 1., 'H2O': 18., 'OH': 17.}
-ORDER = ('CO', 'CI', 'CII', 'O', 'H2', 'H', 'H2O', 'OH')  # order of the species in the arrays
+MASS = {'CO': 28., 'CI': 12., 'CII': 12., 'O': 16., 'H2': 2., 'H': 1., 'H2O': 18., 'OH': 17.,
+        '13CO': 29., 'C18O': 30.}
+ORDER = ('CO', 'CI', 'CII', 'O', 'H2', 'H', 'H2O', 'OH', '13CO', 'C18O')  # order of the species in the arrays
 # daughter species, added automatically
 DAUGHTERS = {'CO': ('CI', 'O'), 'CI': ('CII',), 'CII': ('CI',), 'O': (), 'H2': ('H',), 'H': (),
-             'H2O': ('OH', 'H'), 'OH': ('O', 'H')}
+             'H2O': ('OH', 'H'), 'OH': ('O', 'H'), '13CO': ('CI', 'O'), 'C18O': ('CI', 'O')}
 # photodissociation products and the fraction of the parent's mass that goes to each
 PRODUCTS = {'CO': (('CI', 12./28.), ('O', 16./28.)),
             'H2': (('H', 1.),),
             'H2O': (('OH', 17./18.), ('H', 1./18.)),
-            'OH': (('O', 16./17.), ('H', 1./17.))}
-PHOTO_ORDER = ('H2O', 'OH', 'CO', 'H2')  # H2O first, so the OH it makes is a source for OH in the same step
+            'OH': (('O', 16./17.), ('H', 1./17.)),
+            # rare isotopologues: one CI and one O atom each (the numbers of atoms are conserved; the mass of
+            # the extra neutrons, at most 1/15 of these trace species' mass, is dropped)
+            '13CO': (('CI', 12./29.), ('O', 16./29.)),
+            'C18O': (('CI', 12./30.), ('O', 16./30.))}
+RARE = {'13CO': 1. / 77., 'C18O': 1. / 560.}  # rare isotopologues and their interstellar ratios to 12CO
+PHOTO_ORDER = ('H2O', 'OH', 'CO', 'H2', '13CO', 'C18O')  # H2O first, so the OH it makes is a source for OH in the same step
 ALIASES = {'C': 'CI', 'C+': 'CII', 'C1': 'CI', 'C2': 'CII'}
 
 
@@ -68,54 +77,85 @@ def expand_species(species):
     return [s for s in ORDER if s in found]
 
 
-class ShieldingTables:
-    """Shielding factors f_X (X = 'CO', 'H2', 'C') from photodissociation/line_shielding.npz:
-    f_X = sum_b F_X,b(N_CO, N_H2, N_H) * prod_Y g_Y,X,b(N_Y), Y = C, H2O, OH.
-    Line absorbers that are not tracked (lines) are fixed at the lowest grid column (no shielding), so
-    the line tables are interpolated only along the axes of the tracked ones."""
+class FastShielding:
+    """Direction-averaged shielding factors from photodissociation/fast_shielding.npz (made by
+    compute_fast_shielding.py), for gas with column density N towards one side:
+        <f_X> = int_0^1 f_X(N/mu) dmu          (1 without gas)
+    With CO and CI as the only absorbers, <f_X> is interpolated in a table of exact integrals. With
+    other absorbers, f_X = sum_q w_Xq exp(-tau_Xq), tau_Xq = sum_i N_i s_Xqi, and each term averages to
+    E2(tau). quadrature=(mu, weights) replaces the exact average by a sum over those directions.
+    isotopologue_shielding.npz (compute_isotopologue_shielding.py) has the second form only."""
 
-    LINES = ('CO', 'H2', 'H')
+    KEY = {'CI': 'C'}  # name in the tables
+    # exp(tau) E2(tau) ~ P(tau)/D(tau), coefficients from the highest order down (relative error < 1.2e-4)
+    P = np.array([6259.830516904856, 19945.436952406708, 8081.4141481714305, 360.33248239333415,
+                  0.999883951347464], dtype=np.float32)
+    D = np.array([6261.196863904211, 32355.625853874204, 37350.61530112896, 9493.850146608944,
+                  367.47519159028815, 1.], dtype=np.float32)
 
-    def __init__(self, path, targets, lines=LINES):
+    def __init__(self, path, targets, absorbers, quadrature=None):
         t = np.load(path)
-        self.lines = [s for s in self.LINES if s in lines]
-        axes = dict(zip(self.LINES, (t['logN_CO'], t['logN_H2'], t['logN_H'])))
-        self.axes = [axes[s] for s in self.lines]
-        cut = tuple(slice(None) if s in self.lines else 0 for s in self.LINES)
-        self.logF = {X: np.ascontiguousarray(t['log10F_' + X][(slice(None),) + cut].astype(np.float64))
-                     for X in targets}
-        self.logN_cont = t['logN_cont']
-        self.logg = {(Y, X): t['log10g_%s_%s' % (Y, X)].astype(np.float64)
-                     for X in targets for Y in ('C', 'H2O', 'OH')}
-        self.k0 = {s: float(t['k0_' + s]) for s in ('CO', 'H2', 'C', 'H2O', 'OH')}  # s-1
-        self.corners = list(itertools.product((0, 1), repeat=len(self.lines)))
+        self.targets = list(targets)
+        self.absorbers = list(absorbers)
+        self.k0 = {key[3:]: float(t[key]) for key in t.files if key.startswith('k0_')}  # s-1
+        self.pair = self.absorbers == ['CO', 'CI'] and 'lnf_CO_C_CO' in t.files
+        if self.pair:
+            self.x0, self.y0 = t['logN_CO'][0], t['logN_C'][0]
+            self.dx, self.dy = t['logN_CO'][1] - self.x0, t['logN_C'][1] - self.y0
+            self.nx, self.ny = len(t['logN_CO']), len(t['logN_C'])
+            if quadrature is None:
+                L = [t['lnfavg_CO_C_' + X] for X in self.targets]
+            else:
+                L = [self._average_table(t['lnf_CO_C_' + X].astype(float), *quadrature) for X in self.targets]
+            self.L = np.stack([x.ravel() for x in L], axis=1).astype(float)  # (nx*ny, targets)
+        else:
+            names = list(t['absorbers'])
+            cols = [names.index(self.KEY.get(s, s)) for s in self.absorbers]
+            self.Q = len(t['w_' + self.targets[0]])
+            self.w = np.stack([t['w_' + X] for X in self.targets]).astype(np.float32)
+            self.s = np.concatenate([t['s_' + X][:, cols] for X in self.targets]).T  # (absorbers, targets*Q)
+            self.quadrature = quadrature
 
-    @staticmethod
-    def _locate(ax, x):
-        x = np.clip(x, ax[0], ax[-1])
-        i = np.clip(np.searchsorted(ax, x, side='right') - 1, 0, len(ax) - 2)
-        return i, (x - ax[i]) / (ax[i + 1] - ax[i])
+    def _average_table(self, L, mu, wmu):
+        """Average of exp(L) over directions, L being ln f on the table's grid (bilinear in L)."""
+        I, J = np.meshgrid(np.arange(self.nx, dtype=float), np.arange(self.ny, dtype=float), indexing='ij')
+        out = 0.
+        for m, w in zip(mu, wmu):
+            x, y = I - np.log10(m) / self.dx, J - np.log10(m) / self.dy
+            i, j = np.minimum(x.astype(int), self.nx - 2), np.minimum(y.astype(int), self.ny - 2)
+            p, q = x - i, y - j
+            out = out + w * np.exp((1. - p) * ((1. - q) * L[i, j] + q * L[i, j + 1])
+                                   + p * ((1. - q) * L[i + 1, j] + q * L[i + 1, j + 1]))
+        return np.log(np.maximum(out, 1.0e-300))
 
-    def f(self, X, logN):
-        """f_X for log10 column densities logN (dict species -> array, all of the same shape; species
-        missing from it have no column). Columns outside the grids are clipped to their edges."""
-        shape = logN['CO'].shape
-        loc = [self._locate(ax, logN[s].ravel()) for ax, s in zip(self.axes, self.lines)]
-        L = self.logF[X]
-        logFb = 0.
-        for c in self.corners:  # multilinear interpolation in log10 F
-            w = 1.
-            idx = [slice(None)]
-            for (i, t), d in zip(loc, c):
-                w = w * (t if d else 1. - t)
-                idx.append(i + d)
-            logFb = logFb + L[tuple(idx)] * w
-        for Y, s in (('C', 'CI'), ('H2O', 'H2O'), ('OH', 'OH')):
-            if s in logN:
-                n, tn = self._locate(self.logN_cont, logN[s].ravel())
-                g = self.logg[(Y, X)]
-                logFb = logFb + g[:, n] * (1 - tn) + g[:, n + 1] * tn
-        return np.sum(10.0 ** logFb, axis=0).reshape(shape)
+    def average(self, N):
+        """<f_X> for column densities N (cm-2), shape (absorbers, n); returns (targets, n)."""
+        if self.pair:
+            logN = np.log10(np.maximum(N, 1.0e-30))
+            x = np.minimum(np.maximum((logN[0] - self.x0) / self.dx, 0.), self.nx - 1.000001)
+            y = np.minimum(np.maximum((logN[1] - self.y0) / self.dy, 0.), self.ny - 1.000001)
+            i, j = x.astype(np.intp), y.astype(np.intp)
+            p, q = (x - i)[:, None], (y - j)[:, None]
+            k, L = i * self.ny + j, self.L
+            a, b = L[k], L[k + self.ny]
+            a = a + q * (L[k + 1] - a)
+            b = b + q * (L[k + self.ny + 1] - b)
+            return np.exp(a + p * (b - a)).T
+        with np.errstate(all='ignore'):  # spurious flags of some BLAS builds, underflow to 0
+            tau = np.minimum(np.maximum(N.T @ self.s, 0.), 1.0e4).astype(np.float32)
+            if self.quadrature is None:
+                T = np.exp(-tau)
+                for c, invert in ((self.P, False), (self.D, True)):
+                    y = c[0] * tau
+                    for a in c[1:-1]:
+                        y += a
+                        y *= tau
+                    y += c[-1]
+                    T = np.divide(T, y, out=T) if invert else np.multiply(T, y, out=T)
+            else:
+                T = sum(np.float32(w) * np.exp(tau * np.float32(-1. / mu)) for mu, w in zip(*self.quadrature))
+            T = T.reshape(N.shape[1], len(self.targets), self.Q)
+            return np.einsum('ntq,tq->tn', T, self.w).astype(float)
 
 
 class vertical_simulation_multispec:
@@ -124,7 +164,8 @@ class vertical_simulation_multispec:
                  width=None, MdotCO=None, xH2O=None, MH2=None, alphar=None, alphav=None, mu0=None,
                  ts_out=None, dt0=None, dt_tol=None, verbose=True, viscous=True, diffusion=True,
                  photodissociation=True, ionization=True, cr_ion=False, co_reformation=False, k_reform=None,
-                 carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None):
+                 carbon_capture=False, pcapture=None, Ntheta=None, fir=None, fco=None, tcoll=None,
+                 x13CO=None, xC18O=None):
         """
         species: list of str, optional
             species to evolve besides CO (always included), e.g. ['H2O', 'H2']; their daughter species
@@ -134,6 +175,10 @@ class vertical_simulation_multispec:
         MH2: float, required if H2 is tracked
             initial (primordial) H2 mass in the belt (Mearth), spread as a Gaussian ring of the belt's
             width and vertically with scale height H. It is not replenished.
+        x13CO, xC18O: float, optional
+            number ratios n(13CO)/n(12CO) and n(C18O)/n(12CO) of the released gas, if '13CO' or 'C18O' are in
+            species. Default: interstellar, 1/77 and 1/560. They are released on top of MdotCO, which is the
+            rate of 12CO alone.
         co_reformation: bool
             gas-phase CO reformation, CI + O -> CO and CII + O -> CO, at a rate k_reform n_C n_O with the
             tracked atomic O (vertical_simulation assumes n_O = n_CI + n_CII instead, which is exact only
@@ -146,6 +191,9 @@ class vertical_simulation_multispec:
             rhos_captured (Mearth/au3, cumulative, at the output epochs).
         pcapture: float
             probability that a collision with a grain captures the carbon atom (0 to 1). Default 1.
+        Ntheta: int, optional
+            number of directions of the radiation field, placed as in vertical_simulation (see
+            functions_misc.ray_directions). By default the average over directions is exact.
         The other parameters are those of vertical_simulation.
         """
         ### default parameters
@@ -162,7 +210,6 @@ class vertical_simulation_multispec:
         default_tf = 1.0e6  # yr
         default_dt_tol = 0.01
         default_ts_out = np.linspace(0., default_tf, 11)
-        default_Ntheta = 10
 
         #### species
         self.species = expand_species(species)
@@ -181,6 +228,18 @@ class vertical_simulation_multispec:
             self.MH2 = float(MH2)
         else:
             self.MH2 = 0.
+
+        self.rare = [s for s in RARE if s in self.species]
+        self.x_rare = {}
+        for s, x in (('13CO', x13CO), ('C18O', xC18O)):
+            if s in self.rare:
+                self.x_rare[s] = RARE[s] if x is None else float(x)
+                if self.x_rare[s] < 0.:
+                    raise ValueError('x%s (number ratio %s/CO released) must not be negative' % (s, s))
+            elif x is not None:
+                raise ValueError("x%s is given but '%s' is not in species" % (s, s))
+        if self.rare and co_reformation:
+            raise ValueError('co_reformation cannot be used with 13CO or C18O: the 13C and 18O atoms are not followed')
 
         #### system and belt
         self.Mstar = Mstar if Mstar is not None else default_Mstar
@@ -237,25 +296,27 @@ class vertical_simulation_multispec:
         self.zmax = self.zmax_to_H * self.H
         self.zs = np.linspace(0., self.zmax, self.Nz)
         self.dz = self.zs[1] - self.zs[0]
-        self.Ntheta = int(Ntheta) if Ntheta is not None and Ntheta > 0 else default_Ntheta
-        self.thetas = np.linspace(0., np.pi / 2. - 1.0e-3, self.Ntheta)
-        self.theta_norm = trapezoid(np.sin(self.thetas), self.thetas) if self.Ntheta > 1 else 1.
-        if self.Ntheta > 1:
-            h = np.diff(self.thetas)
-            w = np.zeros(self.Ntheta)
-            w[:-1] += 0.5 * h
-            w[1:] += 0.5 * h
-            self.w_theta = w * np.sin(self.thetas) / self.theta_norm
-        else:
-            self.w_theta = np.ones(1)
-        self.inv_cos = 1. / np.cos(self.thetas)
+        self.exact_angles = not (Ntheta is not None and Ntheta > 0)
+        self.Ntheta = int(Ntheta) if Ntheta is not None and Ntheta > 0 else 10  # not used if exact_angles
+        mus, self.w_theta = ray_directions(self.Ntheta)
+        self.thetas = np.arccos(mus)
 
         #### shielding tables and unshielded rates (1/yr)
         dir_path = os.path.dirname(os.path.realpath(__file__)) + '/photodissociation/'
-        targets = ['CO', 'C'] + (['H2'] if 'H2' in self.species else [])
-        self.tables = ShieldingTables(dir_path + 'line_shielding.npz', targets,
-                                     lines=[s for s in ('CO', 'H2', 'H') if s in self.species])
+        self.targets = ([] if self.rare else ['CO']) + ['C'] + [s for s in ('H2', 'H2O', 'OH') if s in self.species]
+        self.absorbers = [s for s in ('CO', 'CI', 'H2', 'H', 'H2O', 'OH') if s in self.species]
+        self.iabs = np.array([self.ispec[s] for s in self.absorbers])
+        self.to_N = Mearth / au_cm ** 2. / (self.masses * mp)  # Mearth/au2 -> cm-2, per species
+        quadrature = None if self.exact_angles else (mus, self.w_theta)
+        self.tables = FastShielding(dir_path + 'fast_shielding.npz', self.targets, self.absorbers, quadrature)
         self.k0 = {s: k * year_s for s, k in self.tables.k0.items()}  # 1/yr
+        if self.rare:
+            self.iso_targets = ['CO'] + self.rare
+            iso_absorbers = self.iso_targets + self.absorbers[1:]
+            self.iiso = np.array([self.ispec[s] for s in iso_absorbers])
+            self.iso_tables = FastShielding(dir_path + 'isotopologue_shielding.npz', self.iso_targets, iso_absorbers, quadrature)
+            for s in self.rare:  # the 12CO rate stays that of fast_shielding.npz; the ratios are those of the isotopologue data
+                self.k0[s] = self.k0['CO'] * self.iso_tables.k0[s] / self.iso_tables.k0['CO']
 
         #### adaptive timestep (see vertical_simulation)
         self.dt_diff = 0.3 * self.dz ** 2 / self.nuv_au2_yr
@@ -300,12 +361,15 @@ class vertical_simulation_multispec:
         self.verbose = verbose
         if self.verbose:
             print('species: ' + ', '.join(self.species))
-            print('Zmax = %1.1f au, Nz = %i, Ntheta = %i' % (self.zmax, self.Nz, self.Ntheta))
+            print('Zmax = %1.1f au, Nz = %i, directions: %s'
+                  % (self.zmax, self.Nz, 'exact average' if self.exact_angles else 'Ntheta = %i' % self.Ntheta))
             print('adaptive timestep: maximum relative change per step = %1.1e, maximum timestep = %1.1e yr' % (self.dt_tol, self.dt_max))
             print('t_diffusion = %1.1e yr, t_vis = %1.1e yr' % (self.tvisv, self.tvisr))
             print('MdotCO at t=0 is %1.1e Mearth/yr' % self.MdotCO_t(0.))
             if 'H2O' in self.species:
                 print('MdotH2O at t=0 is %1.1e Mearth/yr (H2O/CO = %g by number)' % (self.MdotH2O_t(0.), self.xH2O))
+            for s in self.rare:
+                print('%s/CO released = 1/%.0f by number' % (s, 1. / self.x_rare[s]) if self.x_rare[s] > 0. else 'no %s released' % s)
             print('T = %1.1f K' % self.Tb)
             if self.co_reformation:
                 print('CO reformation on, k_reform = %1.1e cm3/s' % self.k_reform)
@@ -350,54 +414,64 @@ class vertical_simulation_multispec:
         src[self.ispec['CO']] = MdotCO * self.geometry_belt
         if 'H2O' in self.species:
             src[self.ispec['H2O']] = self.xH2O * MASS['H2O'] / MASS['CO'] * MdotCO * self.geometry_belt
+        for s in self.rare:
+            src[self.ispec[s]] = self.x_rare[s] * MASS[s] / MASS['CO'] * MdotCO * self.geometry_belt
         return src
 
     def Diffusion(self, rho_temp):
         """Vertical diffusion of all species towards a uniform composition (Mearth/au3/yr)."""
-        rhosp1 = np.concatenate([rho_temp[:, 1][:, None], rho_temp], axis=1)  # mirror below the midplane
-        rho_tot = rhosp1.sum(axis=0)
-        eps = np.ones_like(rhosp1)
-        m = rho_tot > 0.
-        eps[:, m] = rhosp1[:, m] / rho_tot[m]
-        eps_dot_half = (eps[:, 1:] - eps[:, :-1]) / self.dz
-        rho_tot_half = (rho_tot[1:] + rho_tot[:-1]) / 2.
-        F_half = self.nuv_au2_yr * rho_tot_half * eps_dot_half
-        rhodot = np.zeros((self.Nspec, self.Nz))
-        rhodot[:, :-1] = (F_half[:, 1:] - F_half[:, :-1]) / self.dz
-        rhodot[:, -1] = -F_half[:, -1] / self.dz  # no flux through zmax
+        rho_tot = rho_temp.sum(axis=0)
+        if rho_tot.min() > 0.:
+            eps = rho_temp / rho_tot
+        else:
+            eps = np.where(rho_tot > 0., rho_temp / np.where(rho_tot > 0., rho_tot, 1.), 1.)
+        # fluxes at the upper boundary of each cell; none through zmax, and by symmetry the flux through
+        # the midplane cell's lower boundary is minus that through its upper one
+        F = np.empty_like(rho_temp)
+        F[:, :-1] = (0.5 * self.nuv_au2_yr / self.dz ** 2) * (rho_tot[1:] + rho_tot[:-1]) * (eps[:, 1:] - eps[:, :-1])
+        F[:, -1] = 0.
+        rhodot = F.copy()
+        rhodot[:, 1:] -= F[:, :-1]
+        rhodot[:, 0] += F[:, 0]
         return rhodot
 
     def column_densities(self, rho):
         """Column densities (cm-2) of each species above (index 0) and below (index 1) each cell,
         excluding the cell itself; shape (Nspec, 2, Nz)."""
-        conv = Mearth / au_cm ** 2. / (self.masses[:, None] * mp)
-        N_tot = 2 * trapezoid(rho, self.zs, axis=1)[:, None] * conv
-        N_top = np.zeros_like(rho)
-        N_top[:, :-1] = np.cumsum(rho[:, :0:-1], axis=1)[:, ::-1] * self.dz * conv
-        N_bottom = N_tot - N_top - rho * self.dz * conv
-        return np.stack([N_top, N_bottom], axis=1)
+        return self._columns(rho, self.to_N)
+
+    def _columns(self, rho, to_N):
+        cells = rho * (to_N * self.dz)[:, None]
+        N_tot = 2. * cells.sum(axis=1) - cells[:, 0]  # both hemispheres: the midplane cell counts once
+        N = np.zeros((rho.shape[0], 2, self.Nz))
+        N[:, 0, :-1] = cells[:, :0:-1].cumsum(axis=1)[:, ::-1]
+        N[:, 1] = N_tot[:, None] - N[:, 0] - cells
+        return N
 
     def rates(self, rho):
         """Photodissociation and photoionisation rates (1/yr, arrays of shape Nz) for the state rho,
-        averaged over rays from both sides: dict with keys 'CO', 'H2' (if tracked) and 'C'."""
-        N = self.column_densities(rho)
-        logN = {s: np.log10(np.maximum(N[self.ispec[s]][:, :, None] * self.inv_cos, 1.0e-300))
-                for s in ('CO', 'H2', 'H', 'CI', 'H2O', 'OH') if s in self.ispec}  # (2, Nz, Ntheta)
+        averaged over directions: dict with keys 'CO', 'C' and, if tracked, 'H2', 'H2O', 'OH', '13CO' and
+        'C18O'."""
         out = {}
-        for X in (['CO', 'C'] + (['H2'] if 'H2' in self.species else [])):
-            f = self.tables.f(X, logN)
-            out[X] = self.k0[X] * 0.5 * np.einsum('szk,k->z', f, self.w_theta)
+        N = self._columns(rho[self.iabs], self.to_N[self.iabs]).reshape(len(self.iabs), -1)  # sides one after the other
+        if self.rare:
+            N_iso = self._columns(rho[self.iiso], self.to_N[self.iiso]).reshape(len(self.iiso), -1)
+            f = self.iso_tables.average(N_iso)
+            out = {X: (0.5 * self.k0[X]) * (f[i, :self.Nz] + f[i, self.Nz:]) for i, X in enumerate(self.iso_targets)}
+            # for the other processes the rare isotopologues count as 12CO (for interstellar ratios, within
+            # 2% of exact integrals for CI, 3% for H2 and ~1% for H2O and OH)
+            N[0] = N_iso[:len(self.iso_targets)].sum(axis=0)
+        f = self.tables.average(N)
+        f = f[:, :self.Nz] + f[:, self.Nz:]
+        out.update({X: (0.5 * self.k0[X]) * f[i] for i, X in enumerate(self.targets)})
         return out
 
     @staticmethod
     def exact_decay(rho0, src, k, dt):
         """Exact solution of drho/dt = src - k rho over dt; returns (rho_end, mass destroyed)."""
-        k = np.broadcast_to(np.asarray(k, dtype=float), rho0.shape)
-        kdt = k * dt
-        f = -np.expm1(-kdt)  # 1 - exp(-k dt)
-        with np.errstate(divide='ignore', invalid='ignore'):
-            growth = np.where(kdt > 0., src * f / np.where(k > 0., k, 1.), src * dt)
-        rho_end = rho0 * (1. - f) + growth
+        k = np.maximum(k, 1.0e-60)  # fully shielded cells: the limit k -> 0 without a division by 0
+        f = -np.expm1(-k * dt)  # 1 - exp(-k dt)
+        rho_end = rho0 * (1. - f) + src * (f / k)
         return rho_end, rho0 + src * dt - rho_end
 
     def photo_step(self, rho, src, rates):
@@ -410,7 +484,7 @@ class vertical_simulation_multispec:
             if X not in self.ispec:
                 continue
             i = self.ispec[X]
-            k = rates[X] if X in rates else self.k0[X]  # H2O and OH: unshielded
+            k = rates[X]
             new[i], destroyed = self.exact_decay(rho[i], src[i] + extra_src[i], k, self.dt)
             for P, frac in PRODUCTS[X]:
                 if P in PRODUCTS:
@@ -434,18 +508,14 @@ class vertical_simulation_multispec:
         """Exact solution over self.dt of dRho_CII/dt = k_ion*Rho_CI - c_rec*Rho_CII**2 with the carbon
         Rho_CI+Rho_CII fixed (see vertical_simulation)."""
         rho_C = rho_CI + rho_CII
-        k = np.broadcast_to(np.asarray(k_ion, dtype=float), rho_C.shape)
+        k = np.maximum(k_ion, 1.0e-60)  # with k -> 0 the solution below tends to pure recombination
         a = k * rho_C
-        D = np.sqrt(k ** 2 + 4. * a * c_rec)
-        rho_CII_new = np.empty_like(rho_C)
-        ok = D > 0.
-        rho_eq = 2. * a[ok] / (k[ok] + D[ok])
-        u0 = rho_CII[ok] - rho_eq
-        one_minus_E = -np.expm1(-D[ok] * self.dt)
-        rho_CII_new[ok] = rho_eq + D[ok] * u0 * (1. - one_minus_E) / (D[ok] + c_rec * u0 * one_minus_E)
-        no = ~ok
-        rho_CII_new[no] = rho_CII[no] / (1. + c_rec * rho_CII[no] * self.dt)
-        rho_CII_new = np.clip(rho_CII_new, 0., rho_C)
+        D = np.sqrt(k * k + 4. * a * c_rec)
+        rho_eq = 2. * a / (k + D)
+        u0 = rho_CII - rho_eq
+        one_minus_E = -np.expm1(-D * self.dt)
+        rho_CII_new = rho_eq + D * u0 * (1. - one_minus_E) / (D + c_rec * u0 * one_minus_E)
+        rho_CII_new = np.minimum(np.maximum(rho_CII_new, 0.), rho_C)
         return rho_C - rho_CII_new, rho_CII_new
 
     def reformation_exact_step(self, rho_CI, rho_CII, rho_O):
@@ -520,13 +590,9 @@ class vertical_simulation_multispec:
     def max_rel_change(self, rho_old, rho_new):
         """Largest relative change of any species' density over a step, among the cells above
         dt_floor_frac of that species' peak both before and after the step."""
-        r = 0.
-        for k in range(rho_new.shape[0]):
-            floor = max(self.dt_floor_frac * rho_new[k].max(), 1.0e-300)
-            m = (rho_new[k] > floor) & (rho_old[k] > floor)
-            if np.any(m):
-                r = max(r, np.max(np.abs(rho_new[k, m] - rho_old[k, m]) / np.maximum(rho_old[k, m], rho_new[k, m])))
-        return r
+        floor = np.maximum(self.dt_floor_frac * rho_new.max(axis=1, keepdims=True), 1.0e-300)
+        m = np.minimum(rho_new, rho_old) > floor
+        return float((np.abs(rho_new - rho_old) * m / np.maximum(np.maximum(rho_old, rho_new), 1.0e-300)).max())
 
     def vertical_evolution(self):
         """Evolve the densities until tf with an adaptive timestep (as in vertical_simulation)."""
@@ -578,8 +644,9 @@ class vertical_simulation_multispec:
             print('simulation finished')
 
     def surface_densities(self):
-        """Surface densities (Mearth/au2) of each species at the output epochs, shape (Nspec, Nt2)."""
-        return 2. * trapezoid(self.rhos, self.zs, axis=1)
+        """Surface densities (Mearth/au2) of each species at the output epochs, shape (Nspec, Nt2):
+        both hemispheres, with the midplane cell counted once."""
+        return (2. * self.rhos.sum(axis=1) - self.rhos[:, 0]) * self.dz
 
     def plot_panels(self, ts_plot=None, cmap='magma'):
         """Vertical number density profiles of each species at several epochs, and surface densities."""

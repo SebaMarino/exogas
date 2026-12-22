@@ -20,8 +20,8 @@ Run from this folder to regenerate, in the current directory,
     python compute_tau_CO_matrix.py --plot     # also show them
 
 The shipped tables were regenerated with this script in December 2026, after the vertical model
-started normalising its angle integral (unshielded timescale exactly 130 yr). The previous tables
-(Nov 2021, exogas commit 43cee6f) had timescales 0.12% longer. Regenerating the tables changes the
+started placing its rays at Gauss-Legendre points (see exogas.functions_misc.ray_directions). The
+previous tables (exogas commit cc80936, equally spaced angles) had timescales up to 1.8% too long. Regenerating the tables changes the
 radial results: update the radial test references at the same time (see README.md).
 
 Both grids span column densities of 1e5 to 1e25 cm-2, converted to surface densities with the

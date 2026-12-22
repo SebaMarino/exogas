@@ -102,13 +102,13 @@ def test_time_varying_input_budget():
 
 
 def test_unshielded_co_equilibrium():
-    """Unshielded CO with no transport: M_CO(t) = Mdot*tau*(1 - exp(-t/tau)), tau ~ 130 yr."""
+    """Unshielded CO with no transport: M_CO(t) = Mdot*tau*(1 - exp(-t/tau)), tau ~ 122.5 yr."""
     Mdot = 1e-12  # far too little gas for any shielding
     sim = run_radial(**dict(cases.RADIAL_BASE, MdotCO=Mdot, alpha=1e-2, viscous=False,
                             diffusion=False, ts_out=np.linspace(0., 3000., 4)))
     MCO, _ = radial_masses(sim)
     tau = tau_CO_matrix(sim.Sigma_g[0, :, -1], sim.Sigma_g[1, :, -1], sim.log10tau_interp)[sim.ibelt]
-    assert tau == pytest.approx(130., rel=0.01)  # sanity: really unshielded
+    assert tau == pytest.approx(122.5, rel=0.01)  # sanity: really unshielded
     t = sim.ts[1:]
     np.testing.assert_allclose(MCO[1:], Mdot * tau * (1.0 - np.exp(-t / tau)), rtol=0.02)
 

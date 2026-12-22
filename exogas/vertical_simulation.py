@@ -9,11 +9,6 @@ from tqdm import tqdm
 from exogas.constants import *
 from exogas.functions_misc import *
 
-try: # numpy>=2.0 (np.trapz is deprecated there and will be removed)
-    from numpy import trapezoid
-except ImportError: # older numpy
-    from numpy import trapz as trapezoid
-
 
 class vertical_simulation:
 
@@ -138,20 +133,10 @@ class vertical_simulation:
         self.zs=np.linspace(0., self.zmax, self.Nz)
         self.dz=(self.zs[1]-self.zs[0])
         self.Ntheta=int(Ntheta) if Ntheta is not None and Ntheta>0 else default_Ntheta
-        self.thetas=np.linspace(0., np.pi/2.-1.0e-3, self.Ntheta)
-        # the discrete angle integral of sin(theta) is slightly below 1 (0.996 for Ntheta=10); dividing by it
-        # makes the unshielded photodissociation and ionisation rates exact
-        self.theta_norm=trapezoid(np.sin(self.thetas), self.thetas) if self.Ntheta>1 else 1.
-        # weights such that sum_k f(theta_k)*w_theta[k] = trapezoid(sin(theta)*f(theta), theta)/theta_norm
-        if self.Ntheta>1:
-            h=np.diff(self.thetas)
-            w=np.zeros(self.Ntheta)
-            w[:-1]+=0.5*h
-            w[1:]+=0.5*h
-            self.w_theta=w*np.sin(self.thetas)/self.theta_norm
-        else:
-            self.w_theta=np.ones(1) # a single vertical ray
-        self.inv_cos=1./np.cos(self.thetas) # path length factor of each ray
+        # directions of the interstellar radiation field: polar angles and weights (adding up to 1)
+        mus, self.w_theta=ray_directions(self.Ntheta)
+        self.thetas=np.arccos(mus)
+        self.inv_cos=1./mus # path length factor of each ray
         # yr, unshielded CI photoionisation timescale in the ISRF (rate 3.39e-10 s-1) with the Leiden database
         # CI photoionisation cross section (Heays et al. 2017; see photodissociation/README.md). Until December
         # 2026 this was 100.4 yr, from a constant cross section of 1.6e-17 cm2.
@@ -224,11 +209,11 @@ class vertical_simulation:
 
 
         self.rho_dot=self.MdotCO_t(0.)*self.geometry_belt
-        self.rho_eq_unshielded = self.rho_dot * 130.
+        self.rho_eq_unshielded = self.rho_dot * tau_CO_unshielded
 
         if self.co_reformation:
             # estimated reformation timescale, using the max C+O density reachable as the CO input rate density x the (radial) viscous timescale
-            # (analogous to rho_eq_unshielded above, which uses the same rho_dot but the unshielded CO photodissociation timescale of 130 yr instead;
+            # (analogous to rho_eq_unshielded above, which uses the same rho_dot but the unshielded CO photodissociation timescale tau_CO_unshielded instead;
             # tvisr, not tvisv, matches Sigma_SS=MdotCO*tvis in Marino+2022, i.e. the reservoir that can build up under shielding)
             rho_CO_max=self.rho_dot*self.tvisr # Mearth/au3
             n_ref=np.max(rho_CO_max)*Mearth/au_cm**3./(12.*mp) # cm-3, proxy for both n_C and n_O (see R_CO_reformation)
@@ -341,7 +326,7 @@ class vertical_simulation:
     def Photodissociation_CO(self, rho_temp):
         """CO photodissociation rate (Mearth/au3/yr) with the current column densities."""
         f_ph, _ = self.shielding_rates(*self.columns_stacked())
-        return f_ph*rho_temp[0,:]/260.
+        return f_ph*rho_temp[0,:]/(2.*tau_CO_unshielded)
 
     def R_ion(self):
         """CI photoionisation rate (1/yr) with the current column densities."""
@@ -421,7 +406,7 @@ class vertical_simulation:
         out=[]
         for rho, m in ((rho_CO, 28.), (rho_CI, 12.)):
             conv=Mearth/au_cm**2./(m*mp)
-            N_tot=2*trapezoid(rho, self.zs)*conv
+            N_tot=(2.*rho.sum()-rho[0])*self.dz*conv # both hemispheres: the midplane cell counts once
             N_top=np.zeros(self.Nz)
             N_top[:-1]=np.cumsum(rho[:0:-1])[::-1]*self.dz*conv # sum of the cells above
             N_bottom=N_tot-N_top-rho*self.dz*conv
@@ -610,10 +595,10 @@ class vertical_simulation:
         return rho_next
 
     def CO_exact_step(self, rho_CO_start, rho_dot_in, f_ph):
-        """Exact solution of drho_CO/dt = rho_dot_in - rho_CO/tau over self.dt, with tau=260 yr/f_ph fixed
+        """Exact solution of drho_CO/dt = rho_dot_in - rho_CO/tau over self.dt, with tau=2*tau_CO_unshielded/f_ph fixed
         (f_ph: shielding factor summed over both sides, 2 when unshielded).
         Returns rho_CO at the end of the step and the rho_CO destroyed during it."""
-        tau=260./np.maximum(f_ph, 1.0e-300) # yr
+        tau=2.*tau_CO_unshielded/np.maximum(f_ph, 1.0e-300) # yr
         f=-np.expm1(-self.dt/tau)   # 1 - exp(-dt/tau), accurate when dt/tau is tiny
         rho_CO_end=rho_CO_start*(1.-f)+rho_dot_in*tau*f
         rho_CO_destroyed=rho_CO_start+self.dt*rho_dot_in-rho_CO_end

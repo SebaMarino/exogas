@@ -17,11 +17,11 @@ def columns(sim, rho):
 
 
 def test_unshielded_co_equilibrium():
-    """With a negligible input rate and no transport, midplane CO settles at rho_dot * 130 yr.
+    """With a negligible input rate and no transport, midplane CO settles at rho_dot * tau_CO_unshielded.
     (MdotCO is low enough that shielding along grazing rays, ~1e-6 here, is negligible.)"""
     sim = run_vertical(**dict(VBASE, MdotCO=1e-14, viscous=False, diffusion=False, ionization=False,
                               ts_out=np.linspace(0., 3000., 4)))
-    assert sim.rhos[0, 0, -1] / (sim.rho_dot[0] * 130.) == pytest.approx(1.0, rel=1e-4)
+    assert sim.rhos[0, 0, -1] / (sim.rho_dot[0] * exogas.tau_CO_unshielded) == pytest.approx(1.0, rel=1e-4)
 
 
 @pytest.mark.parametrize('zmax_to_H', [5., 1.5])
@@ -34,6 +34,40 @@ def test_mass_budget_without_viscous_loss(zmax_to_H):
     total = S[0] + (S[1] + S[2]) * 28. / 12.
     released = 1e-6 * columns(sim, sim.geometry_belt[:, None])[0] * sim.ts
     np.testing.assert_allclose(total[1:], released[1:], rtol=1e-9)
+
+
+def test_direction_average():
+    """The 10 default directions reproduce the exact average of exp(-tau/mu), the exponential integral E2(tau),
+    and the CO self-shielding averaged with 2000 directions. No gas gives exactly 1 per side."""
+    from scipy.special import expn
+    from exogas.functions_misc import ray_directions
+    sim = quiet(exogas.vertical_simulation, **{k: v for k, v in VBASE.items() if k != 'Ntheta'})
+    assert sim.Ntheta == 10
+    tau = np.concatenate([[0.], np.logspace(-4., 0.7, 40)])
+    N = np.stack([tau, tau]) / exogas.sigma_c1
+    f_ph, f_ion = sim.shielding_rates(np.zeros_like(N), N)
+    np.testing.assert_allclose(f_ion, 2. * expn(2, tau), rtol=1e-3)
+    np.testing.assert_allclose(f_ph, f_ion, rtol=1e-12)
+    assert f_ion[0] == pytest.approx(2., rel=1e-12)
+    NCO = np.stack([np.logspace(10., 20., 60)] * 2)
+    mu, w = ray_directions(2000)
+    exact = 2. * sim.shielding_CO_self(NCO[0][:, None] / mu) @ w
+    np.testing.assert_allclose(sim.shielding_rates(NCO, np.zeros_like(NCO))[0], exact, rtol=1e-3)
+
+
+def test_columns_through_both_hemispheres():
+    """Column above + cell + column below is the full column in every cell, and the gas below each cell is the
+    gas above its mirror image plus the cells in between (the top cell counts in both hemispheres)."""
+    sim = quiet(exogas.vertical_simulation, **dict(VBASE, zmax_to_H=1.5))
+    rho = np.random.default_rng(0).uniform(1., 2., sim.Nz)
+    mirrored = np.concatenate([rho[:0:-1], rho])  # -zmax to zmax; cell i is element Nz-1+i
+    below = np.array([mirrored[:sim.Nz - 1 + i].sum() for i in range(sim.Nz)])
+    above = np.array([mirrored[sim.Nz + i:].sum() for i in range(sim.Nz)])
+    for N, m in zip(sim.column_densities(rho, rho), (28., 12.)):
+        conv = sim.dz * exogas.Mearth / exogas.au_cm**2 / (m * exogas.mp)
+        np.testing.assert_allclose(N[0], above * conv, rtol=1e-12)
+        np.testing.assert_allclose(N[1], below * conv, rtol=1e-12)
+
 
 
 def test_outputs_land_on_ts_out():
