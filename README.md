@@ -18,7 +18,13 @@ and another to model the vertical evolution at the belt centre.
 
 ## Installation
 
-you can simply use pip, e.g. pip install exogas
+Clone the repository and install it with pip:
+
+```bash
+git clone https://github.com/SebaMarino/exogas.git
+cd exogas
+pip install .
+```
 
 ## Usage
 
